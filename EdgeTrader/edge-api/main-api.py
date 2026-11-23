@@ -47,6 +47,7 @@ import os
 import re
 import sys
 import time
+import asyncpg
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
@@ -154,6 +155,16 @@ class SetVirtualBalanceRequest(BaseModel):
     # le=1e12 also keeps inf out of the NUMERIC column (NaN already fails gt=0).
     balance_usdt: float = Field(..., gt=0, le=1e12, description="New virtual equity in USDT (> 0)")
 
+class EdgeSignalOut(BaseModel):
+    id: int
+    symbol: str
+    signal_type: str
+    timeframe: str
+    mlmi: float
+    close_price: float
+    bar_time: datetime
+    source: str
+    strong_bullish_bars_ago: Optional[int] = None
 
 async def _get_db() -> TradeEventsDB:
     return await TradeEventsDB.get_instance()
@@ -345,6 +356,35 @@ async def get_active_trades():
         except Exception as e:
             print(f"⚠️ Error building TradeStatus for {ev.get('trade_id')}: {e}", file=sys.stderr)
     return result
+
+@app.get("/edge_signals", response_model=List[EdgeSignalOut],
+         summary="Signals stored by edge-scanner (edge_signals table)")
+async def get_edge_signals(
+    signal_type: Optional[str] = Query(None, description="e.g. OS_CROSSOVER"),
+    source: Optional[str] = Query("live", description="live | historical | all"),
+    hours: int = Query(24, ge=1, le=48),
+    limit: int = Query(500, ge=1, le=2000),
+):
+    try:
+        db = await _get_db()
+        async with db.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT id, symbol, signal_type, timeframe, rsi AS mlmi, close_price::float8 AS close_price,
+                       bar_time, source,
+                       (payload->'zvolume'->>'strong_bullish_bars_ago')::int AS strong_bullish_bars_ago
+                FROM edge_signals
+                WHERE bar_time > now() - make_interval(hours => $1)
+                  AND ($2::text IS NULL OR signal_type = $2)
+                  AND ($3 = 'all' OR source = $3)
+                ORDER BY bar_time DESC LIMIT $4
+                """,
+                hours, signal_type.strip().upper() if signal_type else None, source or "live", limit)
+    except asyncpg.UndefinedTableError:
+        return []                      # scanner hasn't created the table yet
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Could not read edge_signals: {e}")
+    return [dict(r) for r in rows]
 
 
 def _to_float(v: Any) -> Optional[float]:

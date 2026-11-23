@@ -2,6 +2,7 @@
 
 ## Top Priority
 
+- [ ] Golden/Silver/Platinum Signals
 - [X] ~~*Develop a deployment diagram*~~ [2026-10-05]
 - [ ] implement edge-scanner
   - [X] ~~*Remove Redis Connection*~~ [2026-10-06]
@@ -11,13 +12,13 @@
   - [X] ~~*Pairs from Postgres db*~~ [2026-10-08]
   - [X] ~~*Send signals to the webhooky*~~ [2026-10-08]
   - [X] ~~*MLMI instead of simple RSI*~~ [2026-10-14]
-  - [ ] Send signals to the SQS
-  - [ ] Create a new stack with SQS
-  - [ ] Move reconsiler to a dedicated file
-  - [ ] Supertrend
-  - [ ] Z-Score Volume with CVD Clustering
+  - [X] ~~*Send signals to the SQS*~~ [2026-11-23]
+  - [X] ~~*Create a new stack with SQS*~~ [2026-11-23]
+  - [X] ~~*Move reconsiler to a dedicated file*~~ [2026-11-23]
+  - [X] ~~*Supertrend*~~ [2026-11-23]
+  - [X] ~~*Z-Score Volume with CVD Clustering*~~ [2026-11-23]
 - [ ] MLMI
-  - [ ] UTC timestamp in messages 
+  - [X] ~~*UTC timestamp in messages*~~ [2026-11-23] 
   - [ ] Make sure it matches with the TV
   - [ ] Green and Red triangles to indicate the signal type
 - [ ] implement travis-scanner
