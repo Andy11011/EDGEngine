@@ -2,6 +2,9 @@
 
 ## Top Priority
 
+- [ ] Check that we close the trade on os_crossunder
+- [ ] Check that we take profit ob_crossover
+- [ ] 2 stratagies at one (ability to choose the stratagy)
 - [ ] Edge-trader: New arch
   - [X] ~~*Run virtual node locally*~~ [2026-09-18]
   - [X] ~~*Run real node locally*~~ [2026-09-18]

@@ -31,7 +31,8 @@ Environment (new in this version):
     ZVOL_LENGTH                   20                  Z-score length of the volume indicator
     ZVOL_MAX_POINTS               200                 history used for the cluster percentiles
     ZVOL_ANCHOR                   1D                  CVD anchor period: 1D | 1W | 1M | all (UTC)
-    ZVOL_CVD_MODE                 anchored            anchored = same as the dashboard JS | bar = per-bar signed volume
+    ZVOL_CVD_MODE                 intrabar            intrabar = per-bar delta from 1-minute candles (same as the Pine indicator and EdgeDesk)
+                                                      | bar = per-bar signed volume (candle direction) | anchored = running daily CVD (dashboard JS)
     VOLUME_FILTER                 1                   1 = signals in VOLUME_FILTER_TYPES also need 'Strong Bullish' volume
     VOLUME_FILTER_TYPES           OS_CROSSOVER        which signal types need it (comma separated)
     VOLUME_LOOKBACK_BARS          0                   0 = Strong Bullish on the signal bar itself; N = within the last N bars too
@@ -53,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import os
 import sys
 import json
@@ -80,6 +82,7 @@ from nautilus_trader.model.data import Bar, BarType
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
+from intrabar_delta import MINUTE_MS, fetch_1m, intrabar_deltas, sum_deltas, supports as intrabar_supported
 from mlmi import MLMI, MLMIResult
 from supertrend import SuperTrend, SuperTrendResult
 from zscore_volume import ZScoreVolume, ZScoreVolumeResult
@@ -189,14 +192,15 @@ class MLMISignalConfig(StrategyConfig, frozen=True):
     zvol_length: int = 20               # Z-Score Volume: z-score length
     zvol_max_points: int = 200          # Z-Score Volume: history for the cluster percentiles
     zvol_anchor: str = "1D"             # Z-Score Volume: CVD anchor period (UTC)
-    zvol_cvd_mode: str = "anchored"     # "anchored" = dashboard JS behaviour, "bar" = per-bar signed volume
+    zvol_cvd_mode: str = "intrabar"     # "intrabar" = 1-minute deltas (Pine / EdgeDesk), "bar" = candle direction, "anchored" = daily running CVD
+    intrabar_history_bars: int = 512    # past bars that get exact 1-minute deltas (TTL window + percentile window + margin)
     volume_filter: bool = True          # True = signals in volume_filter_types also need Strong Bullish volume
     volume_filter_types: tuple[str, ...] = ("OS_CROSSOVER",)
     volume_lookback_bars: int = 0       # 0 = same bar only; N = Strong Bullish within the last N bars also counts
 
 
 class _PairState:
-    __slots__ = ("bar_type", "mlmi", "st", "zv", "n_bars", "last_strong_bar", "warming_up")
+    __slots__ = ("bar_type", "mlmi", "st", "zv", "n_bars", "last_strong_bar", "warming_up", "deltas", "lock")
 
     def __init__(self, bar_type: BarType, mlmi: MLMI, st: SuperTrend, zv: ZScoreVolume):
         self.bar_type = bar_type
@@ -206,14 +210,22 @@ class _PairState:
         self.n_bars: int = 0                    # bars processed so far (history + live)
         self.last_strong_bar: int = -1          # n_bars value of the latest "Strong Bullish" bar
         self.warming_up: bool = True
+        self.deltas: dict[int, float] = {}      # bar open ms -> 1-minute volume delta, for the historical bars
+        self.lock = asyncio.Lock()              # keeps the live bars of one pair in order while their delta is fetched
 
 
 class MLMISignalStrategy(Strategy):
-    def __init__(self, config: MLMISignalConfig, sink: Optional[SignalSink] = None):
+    def __init__(self, config: MLMISignalConfig, sink: Optional[SignalSink] = None,
+                 loop: Optional[asyncio.AbstractEventLoop] = None):
         super().__init__(config)
         self._sink = sink
+        self._loop = loop
         self._states: dict[InstrumentId, _PairState] = {}
         self._minutes_per_bar = _parse_interval_minutes(config.bar_interval)
+        self._bar_ms = self._minutes_per_bar * MINUTE_MS
+        # "intrabar" needs the 1-minute candles of every bar; without a loop (or for a bar size that 1m candles
+        # cannot be summed into) the indicator quietly keeps the candle-direction approximation.
+        self._intrabar = config.zvol_cvd_mode == "intrabar" and loop is not None and intrabar_supported(self._bar_ms)
 
     def _new_mlmi(self) -> MLMI:
         c = self.config
@@ -254,7 +266,8 @@ class MLMISignalStrategy(Strategy):
 
         bar_type = BarType.from_str(f"{instrument_id}-{self.config.bar_interval}-LAST-EXTERNAL")
         mlmi = self._new_mlmi()
-        self._states[instrument_id] = _PairState(bar_type, mlmi, self._new_supertrend(), self._new_zvol())
+        state = _PairState(bar_type, mlmi, self._new_supertrend(), self._new_zvol())
+        self._states[instrument_id] = state
 
         total_bars_needed = self.config.historical_bars + mlmi.bars_to_ready
         days_needed = (total_bars_needed * self._minutes_per_bar) / (24 * 60)
@@ -264,9 +277,37 @@ class MLMISignalStrategy(Strategy):
             f"{instrument_id}: requesting ~{total_bars_needed} historical bars (since {start_dt.date()})",
             color=LogColor.BLUE,
         )
+        if self._intrabar:
+            # the 1-minute deltas must be in place BEFORE the historical bars are replayed
+            self._loop.create_task(self._start_pair(instrument_id, state, bar_type, start_dt))
+        else:
+            self.request_bars(bar_type, start=start_dt)
+            self.subscribe_bars(bar_type)
+        return True
+
+    async def _start_pair(self, instrument_id: InstrumentId, state: _PairState, bar_type: BarType, start_dt) -> None:
+        symbol = instrument_id.symbol.value
+        try:
+            last_open = int(datetime.now(timezone.utc).timestamp() * 1000) // self._bar_ms * self._bar_ms - self._bar_ms
+            first_open = last_open - (self.config.intrabar_history_bars - 1) * self._bar_ms
+            call = functools.partial(intrabar_deltas, symbol, first_open, last_open, self._bar_ms)
+            for attempt in (1, 2, 3):
+                try:
+                    state.deltas = await self._loop.run_in_executor(None, call)
+                    break
+                except Exception as e:
+                    if attempt == 3:
+                        raise
+                    self.log.warning(f"{symbol}: 1m volume deltas failed ({e!r}), retrying")
+                    await asyncio.sleep(2.0 * attempt)
+            self.log.info(f"{symbol}: loaded 1-minute volume deltas for {len(state.deltas)} bars", color=LogColor.BLUE)
+        except Exception as e:
+            self.log.error(f"{symbol}: no 1-minute volume deltas ({e!r}); Z-Score Volume uses the candle direction "
+                           f"for its history, so Strong Bullish may differ from TradingView")
+        if self._states.get(instrument_id) is not state:      # unwatched while the deltas were loading
+            return
         self.request_bars(bar_type, start=start_dt)
         self.subscribe_bars(bar_type)
-        return True
 
     def unwatch(self, instrument_id: InstrumentId) -> None:
         state = self._states.pop(instrument_id, None)
@@ -403,7 +444,7 @@ class MLMISignalStrategy(Strategy):
                 )
             self._log_signal(instrument_id, bar, signal_type, res, st, zv, strong_bars_ago, live)
 
-    def _advance(self, state: _PairState, bar: Bar):
+    def _advance(self, state: _PairState, bar: Bar, delta: Optional[float] = None):
         """Feed one closed bar to every indicator of a pair.
 
         All indicators are updated on EVERY bar, before any early return, so that
@@ -415,7 +456,7 @@ class MLMISignalStrategy(Strategy):
 
         state.n_bars += 1
         st = state.st.update(h, l, c)
-        zv = state.zv.update(ts_ms, o, c, v)
+        zv = state.zv.update(ts_ms, o, c, v, delta)
         if zv.strong_bullish:
             state.last_strong_bar = state.n_bars
         strong_bars_ago = state.n_bars - state.last_strong_bar if state.last_strong_bar >= 0 else None
@@ -431,7 +472,8 @@ class MLMISignalStrategy(Strategy):
         if state is None:           # pair was unwatched while history was in flight
             return
 
-        res, st, zv, strong_bars_ago = self._advance(state, data)   # indicators are updated manually
+        ts_ms = round(data.ts_event / 1_000_000)
+        res, st, zv, strong_bars_ago = self._advance(state, data, state.deltas.pop(ts_ms, None))   # indicators are updated manually
         if res is None:             # features (smoothed RSIs) not available yet
             return
 
@@ -447,10 +489,43 @@ class MLMISignalStrategy(Strategy):
         if state is None or state.warming_up:
             return
 
+        if self._intrabar:
+            self._loop.create_task(self._on_live_bar(iid, state, bar))   # needs the bar's 1-minute candles first
+            return
         res, st, zv, strong_bars_ago = self._advance(state, bar)
         if res is None:
             return
         self._emit_signals(iid, bar, res, st, zv, strong_bars_ago, live=True)
+
+    async def _live_delta(self, symbol: str, open_ms: int) -> Optional[float]:
+        """Volume delta of the bar that just closed, from its 1-minute candles (None = could not be fetched)."""
+        last_minute = open_ms + self._bar_ms - MINUTE_MS
+        for attempt in (1, 2, 3):
+            try:
+                rows = await self._loop.run_in_executor(
+                    None, functools.partial(fetch_1m, symbol, open_ms - MINUTE_MS, open_ms + self._bar_ms - 1))
+            except Exception as e:
+                self.log.warning(f"{symbol}: 1m candles for the live delta failed ({e!r}), attempt {attempt}/3")
+                rows = []
+            # the last minute can lag a moment behind the bar's own close; a minute with no trades has no candle
+            # at all, so after a few tries we use what exists
+            if rows and (int(rows[-1][0]) >= last_minute or attempt == 3):
+                return sum_deltas(rows, open_ms, self._bar_ms).get(open_ms)
+            await asyncio.sleep(1.0)
+        return None
+
+    async def _on_live_bar(self, iid: InstrumentId, state: _PairState, bar: Bar) -> None:
+        try:
+            async with state.lock:                                # one bar at a time per pair, in arrival order
+                delta = await self._live_delta(iid.symbol.value, round(bar.ts_event / 1_000_000))
+                if self._states.get(iid) is not state:            # unwatched meanwhile
+                    return
+                res, st, zv, strong_bars_ago = self._advance(state, bar, delta)
+                if res is None:
+                    return
+                self._emit_signals(iid, bar, res, st, zv, strong_bars_ago, live=True)
+        except Exception as e:
+            self.log.error(f"{iid}: live bar failed: {e!r}")
 
 
 async def purge_loop(ttl_hours: int, interval_seconds: float) -> None:
@@ -612,7 +687,7 @@ def main():
     zvol_length = int(os.getenv("ZVOL_LENGTH", "20"))
     zvol_max_points = int(os.getenv("ZVOL_MAX_POINTS", "200"))
     zvol_anchor = os.getenv("ZVOL_ANCHOR", "1D").strip()
-    zvol_cvd_mode = os.getenv("ZVOL_CVD_MODE", "bar").strip().lower()
+    zvol_cvd_mode = os.getenv("ZVOL_CVD_MODE", "intrabar").strip().lower()
     volume_filter = os.getenv("VOLUME_FILTER", "1") == "1"
     volume_filter_types = tuple(
         t.strip().upper() for t in os.getenv("VOLUME_FILTER_TYPES", "OS_CROSSOVER").split(",") if t.strip()
@@ -684,6 +759,7 @@ def main():
         sqs_signal_types=sqs_signal_types,
     )
 
+    ttl_bars = -(-ttl_hours * 60 // _parse_interval_minutes(bar_interval))     # ceil: bars inside the TTL window
     strategy = MLMISignalStrategy(
         MLMISignalConfig(
             bar_interval=bar_interval,
@@ -702,11 +778,13 @@ def main():
             zvol_max_points=zvol_max_points,
             zvol_anchor=zvol_anchor,
             zvol_cvd_mode=zvol_cvd_mode,
+            intrabar_history_bars=ttl_bars + zvol_max_points + zvol_length + 100,
             volume_filter=volume_filter,
             volume_filter_types=volume_filter_types,
             volume_lookback_bars=volume_lookback_bars,
         ),
         sink=sink,
+        loop=node.get_event_loop(),
     )
     reconciler = None if debug else PairReconciler(
         strategy,
