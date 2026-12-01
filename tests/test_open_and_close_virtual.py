@@ -107,9 +107,9 @@ CONTAINER_NAME = "binance-virtual-mainnet-node"
 
 TEST_TICKER = "ATMUSDT.BINANCE"
 TEST_SIDE = "BUY"
-TEST_TP = 0.730
-TEST_EP = 0.688
-TEST_SL = 0.677
+TEST_TP = 0.801
+TEST_EP = 0.772
+TEST_SL = 0.763
 
 # Mirrors the seed row inserted by trades_db_async.py's CREATE TABLE
 # IF NOT EXISTS / INSERT ... ON CONFLICT DO NOTHING for trades_config.
