@@ -15,6 +15,7 @@ Placeholders available in ACTION_TEMPLATES
 ------------------------------------------
 {dot} {tag} {ticker} {side} {size} {ep} {sl} {tp} {fill_price} {role}
 {qty} {commission} {reason} {trade_id} {state} {new_sl}
+{r_multiple} {price} {unrealised}   (RMultipleReached only)
 
 Extra placeholders in RESULT_TEMPLATES
 --------------------------------------
@@ -56,6 +57,7 @@ ACTION_TEMPLATES: Dict[str, Optional[str]] = {
     "CloseRequested": "{dot} {tag} <b>{ticker}</b>: market exit order submitted",
     "CloseFilled": "{dot} {tag} <b>{ticker}</b>: market exit FILLED @ {fill_price} (qty {qty}, fee {commission})",
     "OrderRejected": "{dot} {tag} <b>{ticker}</b>: order REJECTED by venue ({role}): {reason}",
+    "RMultipleReached": "{dot} {tag} <b>{ticker}</b> {side}: 🚀 reached <b>{r_multiple}R</b> @ {price} (unrealised {unrealised} USDT)",
     "OrderDenied": "{dot} {tag} <b>{ticker}</b>: order DENIED by risk engine ({role}): {reason}",
 }
 
@@ -150,6 +152,9 @@ def _base(ev: Dict[str, Any]) -> Dict[str, Any]:
         "reason": meta.get("reason"),
         "state": meta.get("state"),
         "new_sl": _num(meta.get("new_sl")),
+        "r_multiple": meta.get("r_multiple"),
+        "price": _num(meta.get("price")),
+        "unrealised": _signed(meta.get("unrealised_pnl")),
     }
 
 

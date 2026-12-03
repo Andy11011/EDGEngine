@@ -32,6 +32,8 @@ from nautilus_trader.model.events import (
 from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
+from r_multiple import new_r_level, r_multiple
+
 # We'll import the DB lazily inside the strategy to avoid circular imports
 # from trades_db_async import TradeEventsDB
 
@@ -56,6 +58,10 @@ def _env_bool(name: str, default: bool) -> bool:
 DEFAULT_CANCEL_ON_TARGET = _env_bool("EDGE_CANCEL_ON_TARGET", True)
 DEFAULT_BREAK_EVEN = _env_bool("EDGE_BREAK_EVEN", True)
 DEFAULT_BE_CANDLES = int(os.getenv("EDGE_BE_CANDLES", "6"))   # same default as beCandlesToWait in LevelsBot_v1_0_7.pine
+
+# "Trade reached 2R / 3R / ..." Telegram alert (see r_multiple.py). 1R = |fill - initial SL|.
+R_ALERTS = _env_bool("EDGE_R_ALERTS", True)                                              # master switch
+R_ALERT_FIRST_LEVEL = int(os.getenv("EDGE_R_ALERT_FIRST", "2"))                          # first R level that alerts
 
 # Pre-entry price check (see "Pre-entry price check" below).
 ENTRY_PRICE_CHECK = _env_bool("EDGE_ENTRY_PRICE_CHECK", True)                       # master switch
@@ -326,6 +332,9 @@ class TradeStrategy(Strategy):
         self._be_old_sl_coid: Optional[str] = None
         self._be_exit_reason: Optional[str] = None
 
+        # R-multiple alert state: highest R level already announced (1 = nothing yet)
+        self._last_r_notified: int = 1
+
     async def _get_db(self):
         """Lazy load the DB instance (avoids early import issues)."""
         if self._db is None:
@@ -538,8 +547,8 @@ class TradeStrategy(Strategy):
         if self.config.target == "virtual":
             self.subscribe_trade_ticks(self.config.instrument_id)
             self.subscribe_quote_ticks(self.config.instrument_id)
-        elif self._watch_target_before_fill():
-            # Real node: ticks are only needed to spot "target reached before fill"
+        elif self._watch_target_before_fill() or self._r_alerts_on():
+            # Real node: ticks are needed to spot (a) "target reached before fill" and (b) the R-multiple alert "target reached before fill"
             # quickly (bars alone could be up to one bar late). Dropped after the fill.
             self.subscribe_trade_ticks(self.config.instrument_id)
 
@@ -1223,8 +1232,14 @@ class TradeStrategy(Strategy):
         return bool(self.config.cancel_on_target_before_fill and self.config.tp_price is not None)
 
     def _unwatch_ticks(self) -> None:
-        """Real target only: stop the tick feed that was started for the target watch."""
-        if self.config.target != "virtual" and self._watch_target_before_fill():
+        """Real target only: stop the tick feed that was started for the target watch.
+        Kept running after the entry fill while the R-multiple alert needs it."""
+        keep_for_r = self._r_alerts_on() and self._entry_fill_px is not None
+        if (
+            self.config.target != "virtual"
+            and (self._watch_target_before_fill() or self._r_alerts_on())
+            and not keep_for_r
+        ):
             try:
                 self.unsubscribe_trade_ticks(self.config.instrument_id)
             except Exception:
@@ -1261,6 +1276,7 @@ class TradeStrategy(Strategy):
     def on_trade_tick(self, tick: TradeTick) -> None:
         px = float(tick.price)
         self._maybe_cancel_on_target(px, px, "trade_tick")
+        self._check_r_multiple(px)
 
     def on_quote_tick(self, tick: QuoteTick) -> None:
         if self._awaiting_entry_price:
@@ -1273,6 +1289,44 @@ class TradeStrategy(Strategy):
         else:
             px = float(tick.ask_price)
         self._maybe_cancel_on_target(px, px, "quote_tick")
+        self._check_r_multiple(px)   # bid for a long / ask for a short = the price you could exit at
+
+    # ---------- R-multiple alert (Telegram ping at 2R, 3R, 4R, ...) ----------
+    #
+    # After the entry fills, every tick is compared with the INITIAL stop-loss distance
+    # (config.sl_price is never changed by break-even, which uses a separate order).
+    # Each whole R level fires once; a spike straight to 5R sends a single "5R" message.
+    # Only informational: nothing is cancelled or closed here, the decision is yours.
+
+    def _r_alerts_on(self) -> bool:
+        return bool(
+            R_ALERTS
+            and self.config.sl_price is not None
+        )
+
+    def _check_r_multiple(self, price: float) -> None:
+        if (
+            not self._r_alerts_on()
+            or self._entry_fill_px is None
+            or not (self.sm.is_open() or self.sm.state == TradeState.PROTECTING)
+        ):
+            return
+        r = r_multiple(self.config.side, self._entry_fill_px, self.config.sl_price, price)
+        lvl = new_r_level(r, self._last_r_notified, R_ALERT_FIRST_LEVEL)
+        if lvl is None:
+            return
+        self._last_r_notified = lvl
+        direction = 1.0 if self._is_long() else -1.0
+        self.log.info(f"🚀 {self.config.trade_id} reached {lvl}R (now {r:.2f}R @ {price})")
+        self._emit(
+            "RMultipleReached",
+            metadata={
+                "r_multiple": lvl,
+                "r_now": round(r, 3),
+                "price": price,
+                "unrealised_pnl": direction * (price - self._entry_fill_px) * float(self.config.size),
+            },
+        )
 
     # ---------- Feature 2: break-even (lock SL at EP after N candles) ----------
     #
