@@ -2,8 +2,7 @@
 
 ## Top Priority
 
-- [ ] Golden/Silver/Platinum Signals
-- [ ] Multiple stratagies at a time
+- [X] ~~*Golden/Silver/Platinum Signals*~~ [2026-12-03]
 - [X] ~~*Check that newcomers are also processed*~~ [2026-12-02]
 - [X] ~~*Develop a deployment diagram*~~ [2026-10-05]
 - [ ] implement edge-scanner
@@ -35,7 +34,7 @@
 
 ## New Features
 
-- [ ] Do something....
+- [ ] Multiple stratagies at a time
 
 ## Improvements
 

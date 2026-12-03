@@ -33,9 +33,16 @@ Environment (new in this version):
     ZVOL_ANCHOR                   1D                  CVD anchor period: 1D | 1W | 1M | all (UTC)
     ZVOL_CVD_MODE                 intrabar            intrabar = per-bar delta from 1-minute candles (same as the Pine indicator and EdgeDesk)
                                                       | bar = per-bar signed volume (candle direction) | anchored = running daily CVD (dashboard JS)
-    VOLUME_FILTER                 1                   1 = signals in VOLUME_FILTER_TYPES also need 'Strong Bullish' volume
-    VOLUME_FILTER_TYPES           OS_CROSSOVER        which signal types need it (comma separated)
+    VOLUME_FILTER                 1                   1 = signals in VOLUME_FILTER_TYPES get a volume TIER (see below); 0 = no tier, no volume check
+    VOLUME_FILTER_TYPES           OS_CROSSOVER        which signal types get a tier (comma separated)
+    VOLUME_TIERS                  GOLDEN,SILVER,PLATINUM   which tiers are kept; the others are dropped (GOLDEN = the old behaviour)
     VOLUME_LOOKBACK_BARS          0                   0 = Strong Bullish on the signal bar itself; N = within the last N bars too
+    Tiers (the Z-Score Volume cluster of the signal bar; signal_type itself is unchanged):
+        GOLDEN    'Strong Bullish'      (also when it happened within the last VOLUME_LOOKBACK_BARS bars)
+        SILVER    'Bearish Divergence'
+        PLATINUM  'Neutral'
+    The tier is sent as "tier" in the webhook / SQS body, written into the message text and stored in edge_signals.payload.
+
     DISPLAY_TIMEZONE              Asia/Almaty         timezone of the local time in logs / webhook (IANA name or +05:00)
     PAIR_TYPES                    filtered,newcomer   which travis pair_types to scan
     PAIR_POLL_SECONDS             300                 how often to re-read travis' table
@@ -85,7 +92,7 @@ from nautilus_trader.trading.strategy import Strategy
 from intrabar_delta import MINUTE_MS, fetch_1m, intrabar_deltas, sum_deltas, supports as intrabar_supported
 from mlmi import MLMI, MLMIResult
 from supertrend import SuperTrend, SuperTrendResult
-from zscore_volume import ZScoreVolume, ZScoreVolumeResult
+from zscore_volume import BEARISH_DIVERGENCE, NEUTRAL, STRONG_BULLISH, ZScoreVolume, ZScoreVolumeResult
 from pair_reconciler import PairReconciler
 from signal_sink import (
     SIGNAL_SYMBOLS,
@@ -95,6 +102,13 @@ from signal_sink import (
     display_timezone_info,
 )
 from signals_db_async import SignalsDB
+
+# Volume tiers: the Z-Score Volume cluster of the signal bar decides the tier.
+TIER_GOLDEN = "GOLDEN"          # Strong Bullish
+TIER_SILVER = "SILVER"          # Bearish Divergence
+TIER_PLATINUM = "PLATINUM"      # Neutral
+TIERS = (TIER_GOLDEN, TIER_SILVER, TIER_PLATINUM)
+_TIER_BY_CLUSTER = {STRONG_BULLISH: TIER_GOLDEN, BEARISH_DIVERGENCE: TIER_SILVER, NEUTRAL: TIER_PLATINUM}
 
 
 def log(msg: str) -> None:
@@ -197,6 +211,7 @@ class MLMISignalConfig(StrategyConfig, frozen=True):
     volume_filter: bool = True          # True = signals in volume_filter_types also need Strong Bullish volume
     volume_filter_types: tuple[str, ...] = ("OS_CROSSOVER",)
     volume_lookback_bars: int = 0       # 0 = same bar only; N = Strong Bullish within the last N bars also counts
+    volume_tiers: tuple[str, ...] = TIERS   # tiers that are kept (GOLDEN / SILVER / PLATINUM); the rest are dropped
 
 
 class _PairState:
@@ -324,7 +339,7 @@ class MLMISignalStrategy(Strategy):
             f"aligned_labels={c.aligned_labels}, "
             f"supertrend=({c.supertrend_period}, {c.supertrend_factor}) filter={'ON (uptrend only)' if c.supertrend_filter else 'off'}, "
             f"zvol=({c.zvol_length}, {c.zvol_anchor}, {c.zvol_cvd_mode}) "
-            f"filter={('ON for ' + ','.join(c.volume_filter_types) + f' (lookback {c.volume_lookback_bars})') if c.volume_filter else 'off'}",
+            f"filter={('ON for ' + ','.join(c.volume_filter_types) + f' (lookback {c.volume_lookback_bars}, tiers ' + '/'.join(c.volume_tiers) + ')') if c.volume_filter else 'off'}",
             color=LogColor.GREEN,
         )
 
@@ -342,6 +357,7 @@ class MLMISignalStrategy(Strategy):
         zv: Optional[ZScoreVolumeResult],
         strong_bars_ago: Optional[int],
         live: bool,
+        tier: Optional[str] = None,
     ) -> None:
         """Log an MLMI signal and hand it to the DB sink."""
         ts_ms = round(bar.ts_event / 1_000_000)
@@ -352,6 +368,7 @@ class MLMISignalStrategy(Strategy):
             "symbol": str(instrument_id),
             "type": signal_type,
             "signal_symbol": symbol_char,
+            "tier": tier,                   # GOLDEN | SILVER | PLATINUM (None = signal type is not tiered)
             "utc_time": utc_time,           # bar timestamp, UTC
             "local_time": local_time,       # same instant in DISPLAY_TIMEZONE
             "rsi": res.prediction,          # legacy key/column name: now carries the MLMI prediction
@@ -382,8 +399,9 @@ class MLMISignalStrategy(Strategy):
             "source": "live" if live else "historical",
         }
         tag = "LIVE" if live else "HIST"
+        tier_txt = f" [{tier}]" if tier else ""
         self.log.info(
-            f"📝 [{tag}] {symbol_char} {instrument_id.symbol.value} {signal_type} "
+            f"📝 [{tag}] {symbol_char} {instrument_id.symbol.value} {signal_type}{tier_txt} "
             f"{local_time} ({utc_time}) close={float(bar.close)} mlmi={res.prediction:.1f} | {json.dumps(payload)}",
             color=LogColor.GREEN,
         )
@@ -401,13 +419,28 @@ class MLMISignalStrategy(Strategy):
                 "payload": payload,
             })
 
-    def _reject_reason(self, signal_type: str, st: Optional[SuperTrendResult], vol_ok: bool) -> Optional[str]:
+    def _volume_tier(self, signal_type: str, vol_ok: bool, zv: Optional[ZScoreVolumeResult]) -> Optional[str]:
+        """GOLDEN / SILVER / PLATINUM from the volume cluster; None if this type is not tiered or the
+        cluster is not available yet (indicator still warming up)."""
+        c = self.config
+        if not (c.volume_filter and signal_type in c.volume_filter_types):
+            return None
+        if vol_ok:                                   # Strong Bullish on the bar (or within the lookback): as before
+            return TIER_GOLDEN
+        if zv is None or zv.label is None:
+            return None
+        return _TIER_BY_CLUSTER.get(zv.label)
+
+    def _reject_reason(self, signal_type: str, st: Optional[SuperTrendResult], tier: Optional[str]) -> Optional[str]:
         """Why a signal must be dropped (None = it passes every filter)."""
         c = self.config
         if c.supertrend_filter and (st is None or not st.uptrend):
             return "SuperTrend not in uptrend"
-        if c.volume_filter and signal_type in c.volume_filter_types and not vol_ok:
-            return "no Strong Bullish volume"
+        if c.volume_filter and signal_type in c.volume_filter_types:
+            if tier is None:
+                return "volume cluster not available yet"
+            if tier not in c.volume_tiers:
+                return f"{tier} tier not enabled"
         return None
 
     def _emit_signals(
@@ -422,9 +455,10 @@ class MLMISignalStrategy(Strategy):
     ) -> None:
         vol_ok = strong_bars_ago is not None and strong_bars_ago <= self.config.volume_lookback_bars
         for signal_type in res.signals:
-            # Filters: SuperTrend uptrend (all types) + Strong Bullish volume (volume_filter_types).
+            # Filters: SuperTrend uptrend (all types) + volume tier (volume_filter_types, kept tiers in volume_tiers).
             # Rejected signals are not stored and not sent to the webhook (live ones are logged).
-            reason = self._reject_reason(signal_type, st, vol_ok)
+            tier = self._volume_tier(signal_type, vol_ok, zv)
+            reason = self._reject_reason(signal_type, st, tier)
             if reason is not None:
                 if live:
                     self.log.info(
@@ -436,13 +470,13 @@ class MLMISignalStrategy(Strategy):
             if live:
                 prev = res.prev_prediction
                 self.log.warning(
-                    f"🚨 {SIGNAL_SYMBOLS.get(signal_type, '')} {instrument_id} MLMI {signal_type} "
+                    f"🚨 {SIGNAL_SYMBOLS.get(signal_type, '')} {instrument_id} MLMI {signal_type}{f' [{tier}]' if tier else ''} "
                     f"[{bar_time_local(round(bar.ts_event / 1_000_000))}] "
                     f"(prediction {prev:.1f} -> {res.prediction:.1f}, "
                     f"OS {res.os_level:.1f} / OB {res.ob_level:.1f}, zone {res.zone}) 🚨",
                     color=LogColor.MAGENTA if signal_type.startswith("OB") else LogColor.CYAN,
                 )
-            self._log_signal(instrument_id, bar, signal_type, res, st, zv, strong_bars_ago, live)
+            self._log_signal(instrument_id, bar, signal_type, res, st, zv, strong_bars_ago, live, tier)
 
     def _advance(self, state: _PairState, bar: Bar, delta: Optional[float] = None):
         """Feed one closed bar to every indicator of a pair.
@@ -693,6 +727,13 @@ def main():
         t.strip().upper() for t in os.getenv("VOLUME_FILTER_TYPES", "OS_CROSSOVER").split(",") if t.strip()
     )
     volume_lookback_bars = int(os.getenv("VOLUME_LOOKBACK_BARS", "2"))
+    volume_tiers = tuple(
+        t.strip().upper() for t in os.getenv("VOLUME_TIERS", ",".join(TIERS)).split(",") if t.strip()
+    )
+    unknown_tiers = [t for t in volume_tiers if t not in TIERS]
+    if unknown_tiers or not volume_tiers:
+        log(f"❌ VOLUME_TIERS must be a comma separated subset of {list(TIERS)}, got {volume_tiers!r}")
+        sys.exit(1)
     log_level = os.getenv("LOG_LEVEL", "INFO")
     sandbox = os.getenv("BINANCE_SANDBOX", "0") == "1"
     aws_region = os.getenv("AWS_REGION", "ap-southeast-1")
@@ -782,6 +823,7 @@ def main():
             volume_filter=volume_filter,
             volume_filter_types=volume_filter_types,
             volume_lookback_bars=volume_lookback_bars,
+            volume_tiers=volume_tiers,
         ),
         sink=sink,
         loop=node.get_event_loop(),

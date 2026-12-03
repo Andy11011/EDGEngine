@@ -2,7 +2,6 @@
 
 ## Top Priority
 
-- [ ] 2 stratagies at one (ability to choose the stratagy)
 - [X] ~~*Send x2, x3, x4 etc. messages to Telegram*~~ [2026-12-03]
 - [X] ~~*Check that we close the trade on os_crossunder*~~ [2026-12-02]
 - [X] ~~*Check that we take profit ob_crossover*~~ [2026-12-02]
@@ -111,7 +110,7 @@
 
 ## New Features
 
-- [ ] Do something....
+- [ ] 2 stratagies at one (ability to choose the stratagy)
 
 ## Improvements
 

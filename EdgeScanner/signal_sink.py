@@ -45,6 +45,10 @@ SIGNAL_SYMBOLS = {
 }
 
 
+# Volume tier of a signal (set by EDGEScanner from the Z-Score Volume cluster).
+TIER_ICONS = {"GOLDEN": "🥇", "SILVER": "🥈", "PLATINUM": "💎"}
+
+
 def bar_time_utc(bar_time_ms: int) -> str:
     """Bar timestamp (epoch ms) as an ISO-8601 UTC string, e.g. 2026-10-15T14:30:00Z."""
     return datetime.fromtimestamp(bar_time_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -242,6 +246,8 @@ class SignalSink:
         symbol = SIGNAL_SYMBOLS.get(item["signal_type"], "")
         utc_time = bar_time_utc(item["bar_time_ms"])
         local_time = bar_time_local(item["bar_time_ms"])
+        tier = (item.get("payload") or {}).get("tier")          # "GOLDEN" | "SILVER" | "PLATINUM" | None
+        tier_prefix = f"{TIER_ICONS.get(tier, '')} {tier} " if tier else ""
 
         payload = {
             "symbol": item["symbol"],            # e.g. "BTCUSDT"
@@ -255,8 +261,9 @@ class SignalSink:
             "utc_time": utc_time,                # bar timestamp in UTC, ISO-8601
             "local_time": local_time,            # same instant in DISPLAY_TIMEZONE
             "signal_symbol": symbol,             # e.g. "🟢▲"
+            "tier": tier,                        # volume tier: GOLDEN (Strong Bullish) | SILVER (Bearish Divergence) | PLATINUM (Neutral)
             "message": (
-                f"{symbol} {item['symbol']} {item['timeframe']} MLMI "
+                f"{tier_prefix}{symbol} {item['symbol']} {item['timeframe']} MLMI "
                 f"{cross} ({item['rsi']:.1f}) @ {item['close']} [{local_time} | {utc_time}]"
             ),
         }
