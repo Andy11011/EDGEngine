@@ -1493,3 +1493,29 @@ Case A: the whole body is inside the zone.
 Case B: the candle closed inside the zone and has a wick of 30% or more.
 If either case matches, it enters immediately with a market order at the close. 
 From there, SL/TP and the rest of the lifecycle presumably work as in classic.
+
+//--------------------//
+//--------------------//
+//--------------------//
+
+Yes. Newcomers are handled exactly like filtered pairs and produce the same signals.
+
+//--------------------//
+//--------------------//
+//--------------------//
+
+2) OB_CROSSOVER: yes, for both classic and smart, but it's a market exit, not a take-profit order.
+
+
+Smart: covered. While it waits for a setup, it judges every closed candle.
+ A close below the SL cancels the trade with candle_closed_below_sl. 
+ So an unfilled smart trade dies when price breaks the stop-loss zone, 
+ and an OS crossover cancel adds little there.
+
+Classic: not covered. The classic strategy has no close-below-SL rule while the entry is resting. 
+Its on_bar only does the "target reached before fill" cancel while it waits. 
+Its only SL check is the one-time price check when the trade starts (price_beyond_sl).
+If price falls below the SL after that, the limit order stays on the book. 
+The order isn't protected yet either, because the SL and TP are only placed 
+after the entry fills. So an unfilled classic trade can fill below its own stop-loss.
+The same SL breach would also have to be caught somewhere for that case to be covered.

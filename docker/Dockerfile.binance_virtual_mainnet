@@ -26,7 +26,7 @@ COPY EdgeTrader/*.py ./
 ARG STRATEGY=smart
 ENV TRADE_STRATEGY=${STRATEGY}
 COPY EdgeTrader/strategies/trade_strategy_${STRATEGY}.py ./trade_strategy.py
-COPY EdgeTrader/account/*.py ./
+COPY EdgeTrader/math/*.py ./
 COPY EdgeTrader/nodes/binance_virtual_mainnet_node.py ./
 COPY EdgeTrader/sinks/*.py ./
 

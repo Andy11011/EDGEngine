@@ -2,11 +2,9 @@
 
 ## Top Priority
 
-- [ ] Check that newcomers are also processed
-- [ ] Check that we close the trade on os_crossunder
-- [ ] Check that we take profit  oB_crossover
 - [ ] Golden/Silver/Platinum Signals
 - [ ] Multiple stratagies at a time
+- [X] ~~*Check that newcomers are also processed*~~ [2026-12-02]
 - [X] ~~*Develop a deployment diagram*~~ [2026-10-05]
 - [ ] implement edge-scanner
   - [X] ~~*Remove Redis Connection*~~ [2026-10-06]
