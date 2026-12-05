@@ -165,6 +165,7 @@ class EdgeSignalOut(BaseModel):
     bar_time: datetime
     source: str
     strong_bullish_bars_ago: Optional[int] = None
+    tier: Optional[str] = None     # GOLDEN | SILVER | PLATINUM (None = untiered type / row written before tiers existed)
 
 async def _get_db() -> TradeEventsDB:
     return await TradeEventsDB.get_instance()
@@ -361,10 +362,16 @@ async def get_active_trades():
          summary="Signals stored by edge-scanner (edge_signals table)")
 async def get_edge_signals(
     signal_type: Optional[str] = Query(None, description="e.g. OS_CROSSOVER"),
+    tier: Optional[str] = Query(None, description="GOLDEN | SILVER | PLATINUM (comma separated for several)"),
     source: Optional[str] = Query("live", description="live | historical | all"),
     hours: int = Query(24, ge=1, le=48),
     limit: int = Query(500, ge=1, le=2000),
 ):
+    tiers = [t.strip().upper() for t in tier.split(",") if t.strip()] if tier else None
+    if tiers:
+        bad = [t for t in tiers if t not in ("GOLDEN", "SILVER", "PLATINUM")]
+        if bad:
+            raise HTTPException(status_code=422, detail=f"Unknown tier(s) {bad}; use GOLDEN, SILVER, PLATINUM")
     try:
         db = await _get_db()
         async with db.pool.acquire() as conn:
@@ -372,14 +379,16 @@ async def get_edge_signals(
                 """
                 SELECT id, symbol, signal_type, timeframe, rsi AS mlmi, close_price::float8 AS close_price,
                        bar_time, source,
-                       (payload->'zvolume'->>'strong_bullish_bars_ago')::int AS strong_bullish_bars_ago
+                       (payload->'zvolume'->>'strong_bullish_bars_ago')::int AS strong_bullish_bars_ago,
+                       payload->>'tier' AS tier
                 FROM edge_signals
                 WHERE bar_time > now() - make_interval(hours => $1)
                   AND ($2::text IS NULL OR signal_type = $2)
                   AND ($3 = 'all' OR source = $3)
+                  AND ($5::text[] IS NULL OR payload->>'tier' = ANY($5))
                 ORDER BY bar_time DESC LIMIT $4
                 """,
-                hours, signal_type.strip().upper() if signal_type else None, source or "live", limit)
+                hours, signal_type.strip().upper() if signal_type else None, source or "live", limit, tiers)
     except asyncpg.UndefinedTableError:
         return []                      # scanner hasn't created the table yet
     except Exception as e:
