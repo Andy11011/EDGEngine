@@ -51,6 +51,9 @@ Definitions
     trade_mode   starts REAL. REAL -> PAPER when drawdown from the running peak
                  >= 15% or 10 losses in a row. PAPER -> REAL when equity is back
                  at its running peak (new all-time high); streak resets.
+    current_loss_streak   most recent trades back-to-back with pnl <= 0; resets on pnl > 0.
+                          A breakeven trade (pnl == 0) counts as a continuation, matching
+                          the mode-switch counter. Independent of the REAL/PAPER switch.
 """
 
 from __future__ import annotations
@@ -129,7 +132,7 @@ class PortfolioStats:
     duration_days: int
     first_close: Optional[datetime]
     last_close: Optional[datetime]
-
+    current_loss_streak: int = 0 
 
 def _mean(xs: Sequence[float]) -> float:
     return sum(xs) / len(xs)
@@ -197,6 +200,7 @@ def compute_portfolio_stats(
     rois: List[float] = []
     wins = 0
     losing_streak = 0
+    current_loss_streak = 0
     real = True
 
     for t in ordered:
@@ -213,8 +217,10 @@ def compute_portfolio_stats(
         if t.pnl > 0:
             wins += 1
             losing_streak = 0
+            current_loss_streak = 0
         else:
             losing_streak += 1
+            current_loss_streak += 1
 
         if real:
             if dd >= mode.max_dd or losing_streak >= mode.max_consecutive_losses:
@@ -287,4 +293,5 @@ def compute_portfolio_stats(
         duration_days=duration_days,
         first_close=first,
         last_close=last,
+        current_loss_streak=current_loss_streak,
     )

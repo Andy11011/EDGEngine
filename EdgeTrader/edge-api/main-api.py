@@ -29,7 +29,7 @@ Everything it serves comes from Postgres:
                          closed/cancelled, rejections ...). Also
                          /trades_history/{trade_id} for a single trade.
   - /pnl /wr /total_trades_count /mounthly_trades_rate /equity_percent
-    /max_dd_percent /er /cagr /calmar /sharp /sortino /trade_mode /rdyn
+    /max_dd_percent /er /cagr /calmar /sharp /sortino /consecutive_losses /trade_mode /rdyn
                        — year-to-date portfolio statistics, computed from the
                          closed trades in trade_events (portfolio_metrics.py).
                          By DEFAULT they combine real AND virtual trades into
@@ -725,6 +725,11 @@ _metric_route("/sharp", "sharpe", "ratio", lambda s: s.sharpe,
 _metric_route("/sortino", "sortino", "ratio", lambda s: s.sortino,
               "Sortino ratio: mean per-trade return / downside deviation, over ALL trades "
               "(null while there is no losing trade)")
+_metric_route("/consecutive_losses", "consecutive_losses", "trades", lambda s: s.current_loss_streak,
+              "Current number of consecutive losing trades (most recent trades back until a win). "
+              "A breakeven trade (pnl == 0) counts as a loss; a winning trade (pnl > 0) resets the streak. "
+              "REAL -> PAPER mode switches at 10 in a row (MODE_MAX_LOSSES).",
+              integer=True)
 _metric_route("/trade_mode", "trade_mode", "1=real, 0=paper", lambda s: s.trade_mode,
               "Trading mode: 1 = real, 0 = paper (paper after 15% drawdown or 10 losses in a row, "
               "back to real at a new equity high)",
