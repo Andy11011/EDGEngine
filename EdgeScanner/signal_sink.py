@@ -111,8 +111,8 @@ _TRANSIENT_DB_ERRORS = (
 WEBHOOK_SIGNAL_TYPES = frozenset({"OS_CROSSOVER"})
 
 # Live signal types published to the scanner-events SQS queue (SQS_SCANNER_EVENTS_QUEUE_URL).
-# Only the overbought crossover for now; override with SQS_SIGNAL_TYPES.
-SQS_SIGNAL_TYPES = frozenset({"OB_CROSSOVER"})
+# Overbought crossover + oversold crossunder; override with SQS_SIGNAL_TYPES.
+SQS_SIGNAL_TYPES = frozenset({"OB_CROSSOVER", "OS_CROSSUNDER"})
 
 
 class SignalSink:

@@ -51,7 +51,7 @@ Environment (new in this version):
     SIGNAL_TTL_HOURS              48
     SIGNAL_PURGE_INTERVAL_SECONDS 3600
     SQS_SCANNER_EVENTS_QUEUE_URL  (unset)             SQS queue URL of scanner-events (stack output ScannerEventsQueueUrl); unset = SQS off
-    SQS_SIGNAL_TYPES              OB_CROSSOVER        live signal types published to that queue (comma separated)
+    SQS_SIGNAL_TYPES              OB_CROSSOVER,OS_CROSSUNDER        live signal types published to that queue (comma separated)
     SQS_MAX_RETRIES               3                   send attempts per signal before it is dropped
     AWS_REGION                    ap-southeast-1      region of the queue (credentials: instance role / standard AWS chain)
     DB_* / DB_POOL_MAX_SIZE       same as trades_db_async.py
@@ -753,7 +753,7 @@ def main():
     sqs_queue_url = os.getenv("SQS_SCANNER_EVENTS_QUEUE_URL", "").strip() or None
     sqs_max_retries = int(os.getenv("SQS_MAX_RETRIES", "3"))
     sqs_signal_types = frozenset(
-        t.strip().upper() for t in os.getenv("SQS_SIGNAL_TYPES", "OB_CROSSOVER").split(",") if t.strip()
+        t.strip().upper() for t in os.getenv("SQS_SIGNAL_TYPES", "OB_CROSSOVER,OS_CROSSUNDER").split(",") if t.strip()
     )
 
     try:

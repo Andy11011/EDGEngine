@@ -4,12 +4,13 @@ scanner_signals.py — turns edge-scanner signals (SQS "scanner-events") into tr
 What it does, per message
 -------------------------
   1. Parse the signal (the JSON edge-scanner's SignalSink publishes).
-  2. Ignore it unless its type is one we act on (default: OB_CROSSOVER) and it is
+  2. Ignore it unless its type is one we act on (default: OB_CROSSOVER, OS_CROSSUNDER) and it is
      fresh (SQS SentTimestamp not older than SCANNER_SIGNAL_MAX_AGE_SECONDS).
   3. For each target (virtual, real): is there an ACTIVE trade for that ticker?
        - no  -> nothing to do for that target;
        - yes -> insert a row into `cancel_requests` with reason
-                'scanner_ob_crossover' (claimed once per signal and target).
+                'scanner_<signal type>', e.g. 'scanner_ob_crossover' or
+                'scanner_os_crossunder' (claimed once per signal and target).
   4. Delete the message.
 
 It never touches a TradeStrategy directly. The existing `cancel_requests_loop` of
@@ -32,7 +33,7 @@ Runs as one more asyncio task in the same event loop as the node (see the nodes'
 
 Env vars:
   SQS_SCANNER_EVENTS_QUEUE_URL     (required to enable it) scanner-events queue URL
-  SCANNER_EXIT_SIGNAL_TYPES        default "OB_CROSSOVER"   comma separated
+  SCANNER_EXIT_SIGNAL_TYPES        default "OB_CROSSOVER,OS_CROSSUNDER"   comma separated
   SCANNER_EXIT_TARGETS             default "virtual,real"
   SCANNER_SIGNAL_MAX_AGE_SECONDS   default 600   older signals are dropped (e.g. after downtime)
   SCANNER_POLL_WAIT_SECONDS        default 20    SQS long-poll wait
@@ -67,7 +68,7 @@ def _csv(name: str, default: str, upper: bool) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class ScannerSignalConfig:
-    signal_types: tuple[str, ...] = ("OB_CROSSOVER",)
+    signal_types: tuple[str, ...] = ("OB_CROSSOVER", "OS_CROSSUNDER")
     targets: tuple[str, ...] = ("virtual", "real")
     max_age_seconds: float = 600.0
     poll_wait_seconds: int = 20
@@ -76,7 +77,7 @@ class ScannerSignalConfig:
     @classmethod
     def from_env(cls) -> "ScannerSignalConfig":
         return cls(
-            signal_types=_csv("SCANNER_EXIT_SIGNAL_TYPES", "OB_CROSSOVER", upper=True),
+            signal_types=_csv("SCANNER_EXIT_SIGNAL_TYPES", "OB_CROSSOVER,OS_CROSSUNDER", upper=True),
             targets=_csv("SCANNER_EXIT_TARGETS", "virtual,real", upper=False),
             max_age_seconds=float(os.getenv("SCANNER_SIGNAL_MAX_AGE_SECONDS", "600")),
             poll_wait_seconds=int(os.getenv("SCANNER_POLL_WAIT_SECONDS", "20")),

@@ -1519,3 +1519,21 @@ If price falls below the SL after that, the limit order stays on the book.
 The order isn't protected yet either, because the SL and TP are only placed 
 after the entry fills. So an unfilled classic trade can fill below its own stop-loss.
 The same SL breach would also have to be caught somewhere for that case to be covered.
+
+//--------------------//
+//--------------------//
+//--------------------//
+
+
+mlmi.py emits all four types: OB_CROSSOVER, OB_CROSSUNDER, OS_CROSSOVER and OS_CROSSUNDER.
+In EDGEScanner._emit_signals, every type goes through the same _log_signal path and is handed to sink.submit(...). This path has no special case for any one type.
+The SuperTrend uptrend filter (SUPERTREND_FILTER, on by default) applies to all types.
+Every type is written to Postgres (edge_signals), as long as it passes the filters above.
+
+
+Volume tier (Golden/Silver/Platinum) filter ---> Applied, because VOLUME_FILTER_TYPES defaults to OS_CROSSOVER
+
+
+Webhook ----> Sent, because WEBHOOK_SIGNAL_TYPES = {"OS_CROSSOVER"} ---> Only logged ("🔕 Webhook skipped")
+
+SQS scanner-events queue ---> Not sent by default ----> Not sent by default

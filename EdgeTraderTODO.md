@@ -2,6 +2,7 @@
 
 ## Top Priority
 
+- [ ] OS Crossunder as an exit signal
 - [X] ~~*Send x2, x3, x4 etc. messages to Telegram*~~ [2026-12-03]
 - [X] ~~*Check that we close the trade on os_crossunder*~~ [2026-12-02]
 - [X] ~~*Check that we take profit ob_crossover*~~ [2026-12-02]
