@@ -117,7 +117,7 @@ phases:
           -e SQS_SCANNER_EVENTS_QUEUE_URL=http://sqs-ci:9324/000000000000/scanner-events \
           "$IMAGE_SCANNER"
 
-      # TODO: confirm APP_PORT matches whatever Dockerfile.api EXPOSEs / the
+      # TODO: confirm APP_PORT matches whatever Dockerfile.node_api EXPOSEs / the
       # app actually listens on, then pass it as an override too.
       - |
         docker run -d --name edge-point --network edgetrader-net \

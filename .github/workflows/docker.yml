@@ -44,7 +44,7 @@ jobs:
           - image_name: binance-real-node
             dockerfile: docker/Dockerfile.binance_real
           - image_name: edge-point
-            dockerfile: docker/Dockerfile.api
+            dockerfile: docker/Dockerfile.node_api
     outputs:
       owner_lc: ${{ steps.prep.outputs.owner_lc }}
     steps:

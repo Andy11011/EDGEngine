@@ -276,7 +276,7 @@ docker build --build-arg STRATEGY=classic -f docker/Dockerfile.binance_real . -t
 For api server:
 
 ```powershell
-docker build -f docker/Dockerfile.api -t edge-point:latest .
+docker build -f docker/Dockerfile.node_api -t edge-point:latest .
 ```
 
 For edge scanner:
