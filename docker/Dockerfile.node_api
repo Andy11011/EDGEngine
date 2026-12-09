@@ -11,8 +11,8 @@ RUN pip install --no-cache-dir -r requirements-api.txt
 COPY EdgeTrader/trades_db_async.py ./
 COPY EdgeTrader/math/trade_metrics.py ./
 COPY EdgeTrader/math/portfolio_metrics.py ./
-COPY EdgeTrader/edge-api/main-api.py ./
-COPY EdgeTrader/edge-api/edge-point.py ./
+COPY EdgePoint/edge-api/edege-node-api.py ./
+COPY EdgePoint/edge-api/edge-point.py ./
 
 EXPOSE 8000
 
