@@ -46,9 +46,9 @@ jobs:
           - image_name: edge-point
             dockerfile: docker/Dockerfile.node_api
           - image_name: edge-scanner-bt
-            dockerfile: docker/Dockerfile_copy.scanner_bt
+            dockerfile: docker/Dockerfile.scanner_bt
           - image_name: binance-virtual-bt-node
-            dockerfile: docker/Dockerfile_copy.binance_virtual_bt
+            dockerfile: docker/Dockerfile.binance_virtual_bt
     outputs:
       owner_lc: ${{ steps.prep.outputs.owner_lc }}
     steps:
