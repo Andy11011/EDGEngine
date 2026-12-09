@@ -45,6 +45,10 @@ jobs:
             dockerfile: docker/Dockerfile.binance_real
           - image_name: edge-point
             dockerfile: docker/Dockerfile.node_api
+          - image_name: edge-scanner-bt
+            dockerfile: docker/Dockerfile_copy.scanner_bt
+          - image_name: binance-virtual-bt-node
+            dockerfile: docker/Dockerfile_copy.binance_virtual_bt
     outputs:
       owner_lc: ${{ steps.prep.outputs.owner_lc }}
     steps:
@@ -113,6 +117,8 @@ jobs:
           - binance-virtual-mainnet-node
           - binance-real-node
           - edge-point
+          - edge-scanner-bt
+          - binance-virtual-bt-node
     steps:
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
