@@ -117,8 +117,6 @@ jobs:
           - binance-virtual-mainnet-node
           - binance-real-node
           - edge-point
-          - edge-scanner-bt
-          - binance-virtual-bt-node
     steps:
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
