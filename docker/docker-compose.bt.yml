@@ -1,0 +1,107 @@
+# BT stack: postgres + node_api_bt + scanner_bt + binance_virtual_bt
+#
+#   cp .env.bt.example .env          # then edit (at least POSTGRES_PASSWORD)
+#   docker compose -f docker-compose.bt.yml up -d --build
+#       -> starts postgres, node_api_bt and binance_virtual_bt
+#   docker compose -f docker-compose.bt.yml run --rm scanner_bt
+#       -> runs one full historical scan (1w Donchian gate, then the other indicators) and exits
+#   docker compose -f docker-compose.bt.yml run --rm scanner_bt python EDGEScannerBT.py --symbols BTCUSDT,ETHUSDT --bars 500
+#       -> a small test scan
+#
+# Build context is the repo root (the Dockerfiles COPY docker/..., EdgeScannerBT/..., EdgePoint/... from there).
+name: edge-bt
+
+x-db-env: &db-env
+  # Everything here talks to the stack's own Postgres, never to production.
+  DATABASE_URL: postgresql://${POSTGRES_USER:-edge}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-edge_bt}
+  # Same database as separate fields, for code that reads DB_* instead of DATABASE_URL (trades_db_async?).
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_NAME: ${POSTGRES_DB:-edge_bt}
+  DB_USER: ${POSTGRES_USER:-edge}
+  DB_PASSWORD: ${POSTGRES_PASSWORD}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-edge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-edge_bt}
+    volumes:
+      - pgdata_bt:/var/lib/postgresql/data
+    ports:
+      # localhost only; 5433 so it does not clash with another Postgres on the host
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  node_api_bt:
+    build:
+      context: .
+      dockerfile: Dockerfile.node_api_bt
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *db-env
+      PORT: "8001"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - "${NODE_API_BT_PORT:-8001}:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  scanner_bt:
+    build:
+      context: .
+      dockerfile: Dockerfile.scanner_bt
+    # Dockerfile.scanner_bt's own CMD still says EDGEScanner.py; this makes the stack independent of that.
+    command: ["python", "EDGEScannerBT.py"]
+    # One-shot batch job, not a service: it exits when the scan is done. The profile keeps `up` from
+    # re-running a long scan every time; `run --rm scanner_bt` / `up scanner_bt` start it explicitly.
+    # Delete the `profiles` lines to scan on every `docker compose up` instead.
+    profiles: ["scan"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *db-env
+      BINANCE_BAR_INTERVAL: ${BINANCE_BAR_INTERVAL:-15-MINUTE}
+      HISTORICAL_BARS: ${HISTORICAL_BARS:-3000}
+      BT_QUOTE_ASSETS: ${BT_QUOTE_ASSETS:-USDT}
+      BT_CONCURRENCY: ${BT_CONCURRENCY:-3}
+      BT_BATCH_SIZE: ${BT_BATCH_SIZE:-20}
+      DONCHIAN_FILTER: ${DONCHIAN_FILTER:-0}
+      SUPERTREND_FILTER: ${SUPERTREND_FILTER:-1}
+      SIGNAL_TTL_HOURS: ${SIGNAL_TTL_HOURS:-48}
+      DISPLAY_TIMEZONE: ${DISPLAY_TIMEZONE:-Asia/Almaty}
+      # only public Binance endpoints are used; no API keys
+
+  binance_virtual_bt:
+    build:
+      context: .
+      dockerfile: Dockerfile.binance_virtual_bt
+      args:
+        STRATEGY: ${STRATEGY:-smart}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Binance / AWS / SQS / Redis ... settings of the node go into .env
+    env_file:
+      - .env
+    environment:
+      <<: *db-env
+
+volumes:
+  pgdata_bt:

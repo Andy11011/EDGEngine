@@ -1644,3 +1644,8 @@ You can connect it to your own Gymnasium environment.
 - pandas / NumPy — feature engineering and historical data.
 - LightGBM — supervised learning baseline.
 - A fuzzy logic library — interpretable market-condition evaluation.
+
+
+
+
+docker compose -f docker-compose.bt.yml up -d

@@ -1,0 +1,18 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+COPY docker/requirements-api.txt ./
+RUN pip install --no-cache-dir -r requirements-api.txt
+
+# Read-only API over edge_signals: only needs SignalsDB (asyncpg), no Nautilus / AWS / trades_db.
+COPY EdgeScannerBT/signals_db_async.py ./
+COPY EdgePoint/edge-api/edge-node-bt-api.py ./
+
+EXPOSE 8001
+
+# edge-node-bt-api.py starts uvicorn itself (PORT, LOG_LEVEL), so no edge-point.py loader is needed.
+CMD ["python", "edge-node-bt-api.py"]
