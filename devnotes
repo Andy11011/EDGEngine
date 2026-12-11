@@ -1537,3 +1537,110 @@ Volume tier (Golden/Silver/Platinum) filter ---> Applied, because VOLUME_FILTER_
 Webhook ----> Sent, because WEBHOOK_SIGNAL_TYPES = {"OS_CROSSOVER"} ---> Only logged ("🔕 Webhook skipped")
 
 SQS scanner-events queue ---> Not sent by default ----> Not sent by default
+
+//--------------------//
+//--------------------//
+//--------------------//
+
+I think you're approaching an interesting direction, and I would actually recommend
+ exploring it for EdgeTrader. However, I wouldn't immediately jump into reinforcement 
+ learning (RL).
+
+What you're describing is a transition from a rule-based trading strategy to an 
+adaptive decision-making system.
+
+
+//--------------------//
+//--------------------//
+//--------------------//
+
+A. Fuzzy logic
+
+Uses degrees of membership rather than hard thresholds.
+Example: instead of wick_ratio >= 0.30, calculate how strongly the candle represents a rejection: 0.2, 0.6, 0.9.
+You define membership functions and rules. It's interpretable and doesn't require training a neural network.
+
+B. Supervised machine learning
+
+Learn from historical market situations and their subsequent outcomes.
+For example, estimate the probability of a favorable outcome given your market features.
+Start with LightGBM, XGBoost or CatBoost, rather than a neural network.
+
+C. Reinforcement learning (RL)
+
+An agent interacts with a simulated trading environment, takes actions and receives rewards.
+It can learn entry timing, position management and exit decisions.
+The challenge is designing a realistic environment and reward function without teaching the agent to exploit simulation mistakes.
+
+D. Contextual bandits
+
+Choose among several available actions based on the current market context, learning which choices tend to work better.
+Less complex than full RL when you don't need to model a long sequence of dependent decisions.
+
+
+3. Existing projects and frameworks worth investigating
+
+//--------------------//
+//--------------------//
+//--------------------//
+
+https://github.com/ai4finance-foundation/finrl  ~3301
+
+A financial RL framework with market environments, agents, training and evaluation. Its ecosystem includes PPO, SAC, DQN and other algorithms.
+
+It also has crypto-related examples and exchange integrations.
+
+
+
+https://github.com/tensortrade-org/tensortrade ~1093
+
+A composable trading RL framework.
+
+Particularly interesting concepts:
+- Custom trading environments.
+- Custom reward schemes.
+- Action schemes.
+- Data feeds and observers.
+
+
+https://github.com/TorchTrade/torchtrade ~1065
+
+
+An interesting newer project built around TorchRL.
+
+Its stated scope includes:
+- PPO and DQN.
+- Offline RL.
+- Online RL.
+- Multi-timeframe observations.
+- Custom market environments.
+- GitHub – TorchTrade
+I'd investigate this one if you specifically want to experiment with PyTorch-based agents. Check its maturity independently
+
+https://github.com/dlr-rm/stable-baselines3
+
+
+This isn't a trading framework. It's a library of RL algorithms.
+
+Provides:
+- PPO
+- DQN
+- SAC
+- TD3
+- A2C
+- Documentation
+You can connect it to your own Gymnasium environment.
+
+
+//--------------------//
+//--------------------//
+//--------------------//
+
+
+- NautilusTrader — execution and simulation.
+- Gymnasium — custom RL environment interface.
+- Stable-Baselines3 — RL algorithms.
+- PyTorch — neural network implementation.
+- pandas / NumPy — feature engineering and historical data.
+- LightGBM — supervised learning baseline.
+- A fuzzy logic library — interpretable market-condition evaluation.
