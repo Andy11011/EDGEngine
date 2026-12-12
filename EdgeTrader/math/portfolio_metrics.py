@@ -34,6 +34,9 @@ Definitions
                  (USDT per trade — how much USDT you expect to make on average
                  per trade; the old per-% ER lived on trade notional, which is
                  not what "expected return" usually means)
+    RR           avg_win_usdt / |avg_loss_usdt|   realised reward:risk (payoff ratio):
+                 how many USDT the average winner makes per USDT the average loser
+                 costs. None until there is at least one losing trade (pnl < 0)
     Sharpe       mean(roi) / std(roi)         population std; one ratio computed
                                               over ALL trades (mean and std of
                                               the per-trade roi sequence), no
@@ -49,7 +52,7 @@ Definitions
     monthly rate trades / duration * 30.44
     Rdyn (%)     Rmin + (Rmax - Rmin) / (1 + exp(-k * (CAGR% - Cmid)))
     trade_mode   starts REAL. REAL -> PAPER when drawdown from the running peak
-                 >= 15% or 10 losses in a row. PAPER -> REAL when equity is back
+                 >= 15% or 15 losses in a row. PAPER -> REAL when equity is back
                  at its running peak (new all-time high); streak resets.
     current_loss_streak   most recent trades back-to-back with pnl <= 0; resets on pnl > 0.
                           A breakeven trade (pnl == 0) counts as a continuation, matching
@@ -88,7 +91,7 @@ class RdynParams:
 class ModeParams:
     """REAL -> PAPER triggers, as MAX_DD_THRESHOLD / CONSECUTIVE_LOSS_THRESHOLD in the script."""
     max_dd: float = field(default_factory=lambda: _env_float("MODE_MAX_DD", 0.15))
-    max_consecutive_losses: int = field(default_factory=lambda: int(_env_float("MODE_MAX_LOSSES", 10)))
+    max_consecutive_losses: int = field(default_factory=lambda: int(_env_float("MODE_MAX_LOSSES", 15)))
 
 
 @dataclass(frozen=True)
@@ -123,6 +126,7 @@ class PortfolioStats:
     avg_win_usdt: float               # mean net_pnl of winning trades, in USDT
     avg_loss_usdt: float              # mean net_pnl of losing trades, in USDT (negative)
     er_usdt: Optional[float]          # expected return per trade, in USDT
+    rr: Optional[float]               # realised reward:risk = avg_win_usdt / |avg_loss_usdt|
     cagr_pct: Optional[float]         # None if it overflows or cannot be defined
     calmar: Optional[float]
     sharpe: Optional[float]
@@ -254,6 +258,8 @@ def compute_portfolio_stats(
     win_rate = wins / n if n else None
     er_usdt = (win_rate * avg_win_usdt + (1 - win_rate) * avg_loss_usdt) if n else None
 
+    rr = avg_win_usdt / abs(avg_loss_usdt) if avg_loss_usdt < 0 else None
+
     # Aggregate Sharpe / Sortino: mean and std (resp. downside deviation) are
     # taken over the WHOLE per-trade roi sequence, not per trade.
     std = _std_pop(rois) if n else 0.0
@@ -284,6 +290,7 @@ def compute_portfolio_stats(
         avg_win_usdt=avg_win_usdt,
         avg_loss_usdt=avg_loss_usdt,
         er_usdt=er_usdt,
+        rr=rr,
         cagr_pct=cagr_pct,
         calmar=calmar,
         sharpe=sharpe,

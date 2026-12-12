@@ -2,6 +2,9 @@
 
 ## Top Priority
 
+- [ ] Update SL button
+- [X] ~~*Change to 15 losses*~~ [2026-12-12]
+- [X] ~~*Show only filled trades option*~~ [2026-12-12]
 - [X] ~~*OS Crossunder as an exit signal*~~ [2026-12-08]
 - [X] ~~*Send x2, x3, x4 etc. messages to Telegram*~~ [2026-12-03]
 - [X] ~~*Check that we close the trade on os_crossunder*~~ [2026-12-02]

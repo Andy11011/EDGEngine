@@ -1649,3 +1649,9 @@ You can connect it to your own Gymnasium environment.
 
 
 docker compose -f docker-compose.bt.yml up -d
+
+//--------------------//
+//--------------------//
+//--------------------//
+
+/trades_history?filled_only=true
