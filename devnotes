@@ -1655,3 +1655,29 @@ docker compose -f docker-compose.bt.yml up -d
 //--------------------//
 
 /trades_history?filled_only=true
+
+
+
+tests/test_health.py::test_health_ok FAILED                              [ 16%]
+tests/test_health.py::test_health_structure FAILED                       [ 33%]
+tests/test_health.py::test_health_virtual_node_connected FAILED          [ 50%]
+tests/test_balances.py::test_virtual_balance_available FAILED            [ 66%]
+tests/test_balances.py::test_mainnet_balance_unavailable_without_real_node FAILED [ 83%]
+tests/test_open_and_close_virtual.py::test_open_then_cancel_trade_lifecycle_virtual FAILED [100%]
+
+
+//--------------------//
+//--------------------//
+//--------------------//
+
+[Container] 2026/12/12 06:48:13.138163 Running command docker logs edge-point || true
+Traceback (most recent call last):
+  File "/app/edge-point.py", line 43, in <module>
+    app = _load_main_api_app()
+          ^^^^^^^^^^^^^^^^^^^^
+  File "/app/edge-point.py", line 39, in _load_main_api_app
+    spec.loader.exec_module(module)
+  File "<frozen importlib._bootstrap_external>", line 995, in exec_module
+  File "<frozen importlib._bootstrap_external>", line 1132, in get_code
+  File "<frozen importlib._bootstrap_external>", line 1190, in get_data
+FileNotFoundError: [Errno 2] No such file or directory: '/app/main-api.py'

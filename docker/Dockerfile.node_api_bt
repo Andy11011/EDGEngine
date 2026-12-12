@@ -10,7 +10,7 @@ RUN pip install --no-cache-dir -r requirements-api.txt
 
 # Read-only API over edge_signals: only needs SignalsDB (asyncpg), no Nautilus / AWS / trades_db.
 COPY EdgeScannerBT/signals_db_async.py ./
-COPY EdgePoint/edge-api/edge-node-bt-api.py ./
+COPY EdgePoint/edge-api/edge-node-bt-api.py ./main-api.py
 
 EXPOSE 8001
 
