@@ -463,8 +463,7 @@ async def get_trades_history(
     instrument: Optional[str] = Query(None, description="Only this instrument, exactly as stored"),
     include_events: bool = Query(True, description="Include each trade's event chain (set false for a light listing)"),
     filled_only: bool = Query(False, description="Only trades whose entry actually filled (drops cancelled/rejected "
-                                                 "and not-yet-filled ones). Applied after the DB query, so a page "
-                                                 "can hold fewer than `limit` rows"),
+                                                 "and not-yet-filled ones). Applied in the DB query, before limit/offset"),
 ):
     """Every trade (open, closed or cancelled) with its event-sourced chain:
     EntrySubmitted -> Opened -> Filled -> SLPlaced/TPPlaced -> SLHit/TPHit ->
@@ -473,11 +472,9 @@ async def get_trades_history(
     db = await _get_db()
     trades = await db.get_trades_history(
         limit=limit, offset=offset, target=target, status=status,
-        instrument=instrument,
+        instrument=instrument, filled_only=filled_only,
         include_events=True,  # metrics are derived from the events; they are only echoed back when include_events is set
     )
-    if filled_only:
-        trades = [t for t in trades if t.get("filled_at") is not None]
     print(f"📊 /trades_history: {len(trades)} trade(s) returned", file=sys.stderr)
 
     result = []

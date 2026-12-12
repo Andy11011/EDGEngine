@@ -649,6 +649,7 @@ class TradeEventsDB:
         include_events: bool = True,
         finished_from: Optional[datetime] = None,   # naive UTC, inclusive: terminal event at/after
         finished_to: Optional[datetime] = None,     # naive UTC, exclusive: terminal event before
+        filled_only: bool = False,                  # only trades whose entry filled (applied BEFORE limit/offset)
     ) -> List[Dict[str, Any]]:
         """
         Returns trades newest-started first. Each row carries the trade's
@@ -698,11 +699,12 @@ class TradeEventsDB:
                 AND ($4::text IS NULL OR s.trade_id = $4)
                 AND ($7::timestamp IS NULL OR t.occurred_at >= $7)
                 AND ($8::timestamp IS NULL OR t.occurred_at < $8)
+                AND ($9::boolean IS NOT TRUE OR f.occurred_at IS NOT NULL)
                 ORDER BY s.started_at DESC, s.trade_id DESC
                 LIMIT $5 OFFSET $6
                 """,
                 target, status, instrument, trade_id, limit, offset,
-                finished_from, finished_to,
+                finished_from, finished_to, filled_only,
             )
             trades = [dict(r) for r in rows]
 
