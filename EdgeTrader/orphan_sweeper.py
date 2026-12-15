@@ -175,7 +175,7 @@ async def sweep_orphans(
                 action = "check Binance; the position should already be flat"
             elif o["filled"]:
                 action = (f"CHECK BINANCE: position may be open; SL/TP orders "
-                          f"edge-{o['trade_id']}-sl / -tp may still be resting. Unmanaged: no break-even, no exit signals")
+                          f"edge-{o['trade_id']}-sl (or -sl1, -sl2.. if the stop was moved) / -tp may still be resting. Unmanaged: no break-even, no exit signals")
             else:
                 action = f"CHECK BINANCE: entry order edge-{o['trade_id']}-entry may still be resting and could fill UNPROTECTED"
                 if cancel_entry is not None and not dry:

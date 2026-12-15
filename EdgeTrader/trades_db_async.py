@@ -231,6 +231,35 @@ class TradeEventsDB:
             await conn.execute("ALTER TABLE cancel_requests ADD COLUMN IF NOT EXISTS reason VARCHAR")
             await conn.execute("ALTER TABLE cancel_requests ADD COLUMN IF NOT EXISTS details JSONB")
 
+            # 8. sl_update_requests — manual stop-loss moves asked for through edge-api
+            #    (POST /update_sl). Same hand-off idea as cancel_requests, but the row
+            #    also carries the OUTCOME so the API can answer the caller:
+            #      pending     written by edge-api, not seen by the node yet
+            #      processing  the node accepted it and is swapping the SL order
+            #      applied     the new SL is live on the venue            (final)
+            #      rejected    the node refused it, `message` says why     (final)
+            #      failed      accepted, but the swap did not complete     (final)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS sl_update_requests (
+                    id BIGSERIAL PRIMARY KEY,
+                    trade_id VARCHAR(64) NOT NULL,
+                    target VARCHAR(10) NOT NULL,
+                    new_sl DOUBLE PRECISION NOT NULL,
+                    source VARCHAR(32),
+                    requested_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    status VARCHAR(12) NOT NULL DEFAULT 'pending',
+                    message TEXT,
+                    applied_sl DOUBLE PRECISION,
+                    processed_at TIMESTAMP
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_sl_update_requests_pending ON sl_update_requests(target, status)")
+            # One unfinished request per trade at a time.
+            await conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_sl_update_requests_inflight "
+                "ON sl_update_requests(trade_id) WHERE status IN ('pending', 'processing')"
+            )
+
             # Indexes
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_trade_events_trade_id ON trade_events(trade_id)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_trade_events_trade_chain ON trade_events(trade_id, occurred_at, event_id)")
@@ -838,6 +867,110 @@ class TradeEventsDB:
                    WHERE id = $1""",
                 request_id,
             )
+
+    # ------------------------------------------------------------------
+    # Manual stop-loss updates — edge-api (POST /update_sl) -> sl_update_requests
+    # -> the node of that target (common_tasks.sl_update_requests_loop).
+    # ------------------------------------------------------------------
+    async def get_sl_context(self, trade_id: str) -> Optional[Dict[str, Any]]:
+        """What edge-api needs to validate a stop-loss update for one trade, or None if the
+        trade_id is unknown: {trade_id, target, instrument, side, size, initial_sl, tp,
+        entry_fill_price, filled, terminal_type (None while open), current_sl}.
+        initial_sl is the SL the position was sized from (first event of the trade);
+        current_sl is the SL now resting (the last SLMoved event, else initial_sl)."""
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                WITH first_event AS (
+                    SELECT target, instrument, side, size, sl, tp
+                    FROM trade_events WHERE trade_id = $1
+                    ORDER BY occurred_at ASC, event_id ASC LIMIT 1
+                )
+                SELECT
+                    fe.target, fe.instrument, fe.side, fe.size,
+                    fe.sl AS initial_sl, fe.tp,
+                    (SELECT f.fill_price FROM trade_events f
+                      WHERE f.trade_id = $1 AND f.event_type = 'Filled'
+                      ORDER BY f.occurred_at ASC, f.event_id ASC LIMIT 1) AS entry_fill_price,
+                    EXISTS (SELECT 1 FROM trade_events f
+                             WHERE f.trade_id = $1 AND f.event_type = 'Filled') AS filled,
+                    (SELECT t.event_type FROM trade_events t
+                      WHERE t.trade_id = $1 AND t.event_type IN ('Closed', 'Cancelled')
+                      ORDER BY t.occurred_at ASC, t.event_id ASC LIMIT 1) AS terminal_type,
+                    (SELECT (m.metadata->>'new_sl')::double precision FROM trade_events m
+                      WHERE m.trade_id = $1 AND m.event_type = 'SLMoved'
+                      ORDER BY m.occurred_at DESC, m.event_id DESC LIMIT 1) AS current_sl
+                FROM first_event fe
+                """,
+                trade_id,
+            )
+        if row is None:
+            return None
+        d = dict(row)
+        d["trade_id"] = trade_id
+        if d["current_sl"] is None:
+            d["current_sl"] = d["initial_sl"]
+        return d
+
+    async def enqueue_sl_update_request(
+        self, trade_id: str, target: str, new_sl: float, source: str = "api"
+    ) -> Optional[int]:
+        """Queue a stop-loss move. Returns the request id, or None if this trade already has an
+        unfinished request (pending/processing). An unfinished request older than 2 minutes is
+        treated as dead (e.g. the node restarted mid-swap) and closed as 'failed' first."""
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE sl_update_requests
+                   SET status = 'failed', message = 'expired without an answer from the node',
+                       processed_at = CURRENT_TIMESTAMP
+                   WHERE trade_id = $1 AND status IN ('pending', 'processing')
+                     AND requested_at < CURRENT_TIMESTAMP - INTERVAL '2 minutes'""",
+                trade_id,
+            )
+            try:
+                return await conn.fetchval(
+                    """INSERT INTO sl_update_requests (trade_id, target, new_sl, source)
+                       VALUES ($1, $2, $3, $4) RETURNING id""",
+                    trade_id, target, float(new_sl), source,
+                )
+            except asyncpg.UniqueViolationError:
+                return None
+
+    async def fetch_pending_sl_update_requests(self, target: str) -> List[Dict[str, Any]]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT * FROM sl_update_requests
+                   WHERE target = $1 AND status = 'pending'
+                   ORDER BY requested_at ASC""",
+                target,
+            )
+            return [dict(r) for r in rows]
+
+    async def mark_sl_update_request(
+        self, request_id: int, status: str, message: Optional[str] = None,
+        applied_sl: Optional[float] = None,
+    ) -> None:
+        """Record the node's answer. 'processing' only moves a still-'pending' row (so a fast
+        final answer is never overwritten); final statuses stamp processed_at."""
+        async with self.pool.acquire() as conn:
+            if status == "processing":
+                await conn.execute(
+                    """UPDATE sl_update_requests SET status = 'processing', message = $2
+                       WHERE id = $1 AND status = 'pending'""",
+                    request_id, message,
+                )
+            else:
+                await conn.execute(
+                    """UPDATE sl_update_requests
+                       SET status = $2, message = $3, applied_sl = $4, processed_at = CURRENT_TIMESTAMP
+                       WHERE id = $1""",
+                    request_id, status, message, applied_sl,
+                )
+
+    async def get_sl_update_request(self, request_id: int) -> Optional[Dict[str, Any]]:
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM sl_update_requests WHERE id = $1", request_id)
+            return dict(row) if row else None
 
     # ------------------------------------------------------------------
     # Tickers to scan — scanner_results_l1 (table owned by travis-scanner).

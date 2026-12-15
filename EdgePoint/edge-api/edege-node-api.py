@@ -38,7 +38,13 @@ Everything it serves comes from Postgres:
                          at once.
   - /tickers           — GET: pairs edge-scanner watches (latest row of
                          scanner_results_l1); POST: replace that list (TravisScanner).
-  - /help              — lists every route this service exposes.
+  - /update_sl         — POST: move the stop-loss of an open trade by hand; GET
+                         /update_sl/{request_id}: its outcome (sl_update_api.py).
+  - /help              — lists every route this service exposes, with the name, type,
+                         default and meaning of every parameter and body field.
+
+Every request/response variable is described with pydantic Field(description=...) or
+Query(description=...), so the same text shows up in /docs, /openapi.json and /help.
 """
 
 from __future__ import annotations
@@ -52,12 +58,13 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, StrictFloat, StrictInt, field_validator
 
 from portfolio_metrics import ClosedTrade, PortfolioStats, compute_portfolio_stats
 from trade_metrics import compute_trade_metrics
+from sl_update_api import build_router as build_sl_update_router
 from trades_db_async import TradeEventsDB
 
 app = FastAPI()
@@ -72,103 +79,144 @@ BNB_USDT_FALLBACK: Optional[float] = float(_bnb_fallback_raw) if _bnb_fallback_r
 
 
 class TradeStatus(BaseModel):
-    trade_id: str
-    state: str
-    instrument: str
-    side: str
-    size: float
-    entry_price: Optional[float]
-    sl_price: Optional[float]
-    tp_price: Optional[float]
+    """One currently open trade (see /active_trades)."""
+    trade_id: str = Field(..., description="Unique trade id, '<TICKER>_<signal time>_<target>', e.g. 'BTCUSDT_20260115T093000_real'.")
+    state: str = Field(..., description="Always 'Opened': the trade has an Opened event and no Closed/Cancelled event yet. "
+                                        "Use /trades_history/{trade_id} for the detailed lifecycle.")
+    instrument: str = Field(..., description="Nautilus instrument id: ticker + venue, e.g. 'BTCUSDT.BINANCE'.")
+    side: str = Field(..., description="'BUY' (long) or 'SELL' (short).")
+    size: float = Field(..., description="Position size in base-asset units (e.g. BTC), calculated from equity, risk ratio, entry and stop-loss.")
+    entry_price: Optional[float] = Field(..., description="Planned entry price (EP) in USDT; null if the trade has none.")
+    sl_price: Optional[float] = Field(..., description="INITIAL stop-loss in USDT: the one the size was calculated from. It never changes, "
+                                                       "even after the stop was moved with POST /update_sl.")
+    tp_price: Optional[float] = Field(..., description="Take-profit price in USDT; null if the trade has none.")
+    current_sl_price: Optional[float] = Field(None, description="Stop-loss resting now, in USDT: the last stop-loss moved with POST /update_sl, "
+                                                                "or the initial one (sl_price) if it was never moved.")
 
 
 class TradeEventOut(BaseModel):
-    event_id: int
-    previous_event_id: Optional[int]
-    event_type: str
-    size: float
-    ep: Optional[float]
-    sl: Optional[float]
-    tp: Optional[float]
-    fill_price: Optional[float]
-    close_reason: Optional[str]
-    cancel_reason: Optional[str]
-    metadata: Optional[Dict[str, Any]] = None  # order role, order ids, qty, commission, ...
-    occurred_at: datetime
+    """One immutable row of the trade's event log."""
+    event_id: int = Field(..., description="Unique, increasing id of the event.")
+    previous_event_id: Optional[int] = Field(..., description="event_id of the previous event of the same trade; null for the first one.")
+    event_type: str = Field(..., description="What happened, e.g. EntrySubmitted, Opened, Filled, SLPlaced, TPPlaced, SLHit, TPHit, "
+                                             "SLMoveRequested, SLMoveCancelSent, SLMoved, CancelRequested, CloseRequested, CloseFilled, "
+                                             "OrderRejected, OrderDenied, RMultipleReached, Closed, Cancelled.")
+    size: float = Field(..., description="Trade size in base-asset units.")
+    ep: Optional[float] = Field(..., description="Planned entry price (USDT).")
+    sl: Optional[float] = Field(..., description="INITIAL stop-loss (USDT), repeated on every event. Moves are in metadata.new_sl of SLMoved events.")
+    tp: Optional[float] = Field(..., description="Take-profit price (USDT).")
+    fill_price: Optional[float] = Field(..., description="Execution price (USDT) for fill events (Filled, SLHit, TPHit, CloseFilled, Closed); null otherwise.")
+    close_reason: Optional[str] = Field(..., description="Why the position was exited (Closed event): sl_hit, tp_hit, user_close, "
+                                                         "scanner_<signal type>, sl_update_failed_exit, protection_failed_exit ...")
+    cancel_reason: Optional[str] = Field(..., description="Why the trade was cancelled (Cancelled event): entry_cancelled, target_before_fill, "
+                                                          "price_beyond_sl, node_restart_lost, scanner_<signal type> ...")
+    metadata: Optional[Dict[str, Any]] = Field(None, description="Event details: order_role (entry/sl/tp/close), client/venue order ids, "
+                                                                 "last_qty, last_px, commission, reason, old_sl/new_sl, request_id ...")
+    occurred_at: datetime = Field(..., description="When the event was written (UTC).")
 
 
 class TradeMetricsOut(BaseModel):
     """Derived from the trade's events by trade_metrics.compute_trade_metrics
     (definitions live there). Null for trades that are still open."""
-    ticker: str                         # instrument without the venue suffix
-    side: str
-    target: str
-    win: Optional[bool]                 # pnl > 0 (fees not included)
-    pnl: Optional[float]                # (exit - entry fill) * size, sign-flipped for SELL; before fees
-    fee_usdt: float                     # fees paid in USDT (base-asset fees converted at fill price)
-    fee_bnb: float                      # fees paid in BNB (native units)
-    fee_bnb_usdt: Optional[float]       # BNB fees valued in USDT; null if no rate is known
-    net_pnl: Optional[float]            # pnl - fee_usdt (BNB fees excluded); null if fees can't be priced
-    roi_pct: Optional[float]            # pnl / (entry fill * size) * 100 (before fees)
-    duration_s: Optional[float]         # seconds in the position (filled_at -> finished_at)
-    fills_complete: Optional[bool]      # False: recorded fills don't add up to size, fees may be understated
-    notes: List[str] = []               # why a field is null / caveats
+    ticker: str = Field(..., description="Instrument without the venue suffix, e.g. 'BTCUSDT'.")
+    side: str = Field(..., description="'BUY' or 'SELL'.")
+    target: str = Field(..., description="'virtual' (sandbox) or 'real' (live Binance).")
+    win: Optional[bool] = Field(..., description="True when pnl > 0 (fees not considered); null if the PnL is unknown.")
+    pnl: Optional[float] = Field(..., description="Profit/loss in USDT BEFORE fees: direction * (exit - entry fill) * size, direction +1 BUY / -1 SELL.")
+    fee_usdt: float = Field(..., description="Fees paid in USDT (base-asset fees converted at the fill price), positive number.")
+    fee_bnb: float = Field(..., description="Fees paid in BNB, native units. Reported only; not part of net_pnl.")
+    fee_bnb_usdt: Optional[float] = Field(..., description="Always null: BNB fees are deliberately not valued in USDT.")
+    net_pnl: Optional[float] = Field(..., description="pnl - fee_usdt (BNB fees excluded); null if fees could not be priced.")
+    roi_pct: Optional[float] = Field(..., description="pnl / (entry fill price * size) * 100: return on the entry notional, before fees.")
+    duration_s: Optional[float] = Field(..., description="Seconds spent in the position (entry fill -> finish); null if the entry never filled.")
+    fills_complete: Optional[bool] = Field(..., description="False when the recorded fill quantities don't add up to the size (fees may be understated); "
+                                                            "null if no fill quantities were recorded.")
+    notes: List[str] = Field(default_factory=list, description="Why a field is null, and other caveats.")
 
 
 class TradeHistory(BaseModel):
-    trade_id: str
-    target: str  # "virtual" | "real"
-    instrument: str
-    side: str
-    size: float
-    entry_price: Optional[float]
-    sl_price: Optional[float]
-    tp_price: Optional[float]
-    status: Literal["Open", "Closed", "Cancelled"]
-    entry_fill_price: Optional[float]  # None if the entry never filled
-    exit_price: Optional[float]        # price of the last fill (SL/TP/manual close)
-    close_reason: Optional[str]        # sl_hit | tp_hit | user_close
-    cancel_reason: Optional[str]
-    started_at: datetime               # first event of the trade
-    filled_at: Optional[datetime]
-    finished_at: Optional[datetime]    # None while the trade is still open
-    events: Optional[List[TradeEventOut]] = None  # full event chain (default on)
-    metrics: Optional[TradeMetricsOut] = None     # PnL / fees / ROI / duration; null while open
+    """One trade (open, closed or cancelled) with its derived numbers."""
+    trade_id: str = Field(..., description="Unique trade id.")
+    target: str = Field(..., description="'virtual' (sandbox) or 'real' (live Binance).")
+    instrument: str = Field(..., description="Instrument id, e.g. 'BTCUSDT.BINANCE'.")
+    side: str = Field(..., description="'BUY' (long) or 'SELL' (short).")
+    size: float = Field(..., description="Position size in base-asset units.")
+    entry_price: Optional[float] = Field(..., description="Planned entry price (EP), USDT.")
+    sl_price: Optional[float] = Field(..., description="INITIAL stop-loss, USDT (the one the size was calculated from).")
+    tp_price: Optional[float] = Field(..., description="Take-profit price, USDT.")
+    current_sl_price: Optional[float] = Field(None, description="Stop-loss resting now (or at the end, for a finished trade), USDT: the last "
+                                                                "SLMoved value, else the initial sl_price.")
+    status: Literal["Open", "Closed", "Cancelled"] = Field(..., description="Open = no terminal event yet; Closed = position exited; "
+                                                                            "Cancelled = cancelled (check cancel_reason and entry_fill_price).")
+    entry_fill_price: Optional[float] = Field(..., description="Price the entry filled at, USDT; null if the entry never filled.")
+    exit_price: Optional[float] = Field(..., description="Price of the exit fill (SL/TP/market close), USDT.")
+    close_reason: Optional[str] = Field(..., description="Why the position was exited: sl_hit, tp_hit, user_close, scanner_<signal type> ...")
+    cancel_reason: Optional[str] = Field(..., description="Why the trade was cancelled, if it was.")
+    started_at: datetime = Field(..., description="Time of the trade's first event (UTC).")
+    filled_at: Optional[datetime] = Field(..., description="Time the entry filled (UTC); null if it never did.")
+    finished_at: Optional[datetime] = Field(..., description="Time of the terminal event (UTC); null while the trade is open.")
+    events: Optional[List[TradeEventOut]] = Field(None, description="Full event chain in chronological order (only when include_events=true).")
+    metrics: Optional[TradeMetricsOut] = Field(None, description="PnL / fees / ROI / duration; null while the trade is open.")
+
+
+class HelpParameter(BaseModel):
+    name: str = Field(..., description="Parameter or body-field name.")
+    location: str = Field(..., description="Where it goes: 'query', 'path', 'header' or 'body' (JSON field).")
+    type: str = Field(..., description="Value type, e.g. integer, number, string, boolean, array[string], enum(a|b).")
+    required: bool = Field(..., description="True if the call fails without it.")
+    default: Optional[Any] = Field(None, description="Value used when it is omitted.")
+    description: Optional[str] = Field(None, description="What the variable means, units and allowed values.")
 
 
 class HelpEndpoint(BaseModel):
-    method: str
-    path: str
-    description: str
+    method: str = Field(..., description="HTTP method.")
+    path: str = Field(..., description="URL path; {name} marks a path parameter.")
+    description: str = Field(..., description="What the endpoint does.")
+    parameters: List[HelpParameter] = Field(default_factory=list, description="Every query/path/header parameter and JSON body field the endpoint accepts.")
 
 
 class BalanceResponse(BaseModel):
-    source: str  # "virtual" | "testnet" | "mainnet"
-    balance_usdt: Optional[float] = None
-    available: bool
-    detail: Optional[str] = None
+    source: str = Field(..., description='Which balance this is: "virtual" (configured), "testnet" or "mainnet" (real account).')
+    balance_usdt: Optional[float] = Field(None, description="Equity / free balance in USDT; null when not available.")
+    available: bool = Field(..., description="False when the balance could not be read (see detail).")
+    detail: Optional[str] = Field(None, description="Why it is not available (stale heartbeat, DB error ...); null when available.")
 
 
 class SetVirtualBalanceRequest(BaseModel):
     # gt=0: sizing raises PositionSizingError for equity <= 0, so reject it here
     # rather than storing a value that makes every virtual trade fail.
     # le=1e12 also keeps inf out of the NUMERIC column (NaN already fails gt=0).
-    balance_usdt: float = Field(..., gt=0, le=1e12, description="New virtual equity in USDT (> 0)")
+    balance_usdt: float = Field(..., gt=0, le=1e12, description="New virtual equity in USDT (> 0). Used to size the NEXT virtual trade; open trades keep their size.")
+
 
 class EdgeSignalOut(BaseModel):
-    id: int
-    symbol: str
-    signal_type: str
-    timeframe: str
-    mlmi: float
-    close_price: float
-    bar_time: datetime
-    source: str
-    strong_bullish_bars_ago: Optional[int] = None
-    tier: Optional[str] = None     # GOLDEN | SILVER | PLATINUM (None = untiered type / row written before tiers existed)
+    id: int = Field(..., description="Row id in edge_signals.")
+    symbol: str = Field(..., description="Binance symbol, e.g. 'BTCUSDT'.")
+    signal_type: str = Field(..., description="OB_CROSSOVER | OB_CROSSUNDER | OS_CROSSOVER | OS_CROSSUNDER (overbought/oversold MLMI crosses).")
+    timeframe: str = Field(..., description="Bar size, e.g. '15-MINUTE'.")
+    mlmi: float = Field(..., description="MLMI prediction value at the signal bar (stored in the legacy 'rsi' column).")
+    close_price: float = Field(..., description="Close of the signal bar, USDT.")
+    bar_time: datetime = Field(..., description="Open time of the signal bar (UTC).")
+    source: str = Field(..., description="'live' (found by the running scanner) or 'historical' (back-filled).")
+    strong_bullish_bars_ago: Optional[int] = Field(None, description="Bars since the last strong bullish Z-volume bar; null if none.")
+    tier: Optional[str] = Field(None, description="GOLDEN | SILVER | PLATINUM; null = untiered type / row written before tiers existed.")
+
 
 async def _get_db() -> TradeEventsDB:
     return await TradeEventsDB.get_instance()
+
+
+# Optional shared secret for the stop-loss update (it moves a REAL stop order). Unset -> open, like
+# PUT /balance/virtual; set SL_UPDATE_KEY and send it as the X-API-Key header.
+SL_UPDATE_KEY = os.getenv("SL_UPDATE_KEY") or None
+
+
+async def _require_sl_key(x_api_key: Optional[str] = Header(None, description="Shared secret; required only when SL_UPDATE_KEY is set on the server.")) -> None:
+    if SL_UPDATE_KEY and x_api_key != SL_UPDATE_KEY:
+        raise HTTPException(status_code=401, detail="Missing or invalid X-API-Key")
+
+
+app.include_router(build_sl_update_router(get_db=_get_db, dependencies=[Depends(_require_sl_key)]))
 
 
 def _heartbeat_stale(hb: Optional[Dict[str, Any]], max_age_seconds: float = 60.0) -> bool:
@@ -191,6 +239,15 @@ async def health_check():
 
     Overall status is "ok" when at least one node is healthy (trader running
     and its SQS connected); see `healthy_nodes` in the response.
+
+    Response variables:
+      status              "ok" when at least one node is healthy, else "degraded".
+      healthy_nodes       names ("real", "virtual") of nodes whose trader runs and whose SQS is connected.
+      active_trades_count number of open trades (null if it could not be read).
+      dependencies        postgres / nautilus_real / nautilus_virtual / sqs, each {status, detail, ...}:
+                            node status = running | starting | stale_heartbeat (no heartbeat for 60 s) | not_started,
+                            trader_running = whether the Nautilus trader is running, last_seen = last heartbeat (UTC),
+                            sqs status = connected | disconnected | unknown, updated_at = heartbeat time of that report.
     """
     try:
         db = await _get_db()
@@ -344,6 +401,11 @@ async def get_active_trades():
     result = []
     for ev in events:
         try:
+            try:
+                sl_ctx = await db.get_sl_context(ev["trade_id"])
+                current_sl = _to_float(sl_ctx["current_sl"]) if sl_ctx else None
+            except Exception:
+                current_sl = None          # never hide an open trade because of this lookup
             result.append(TradeStatus(
                 trade_id=ev["trade_id"],
                 state="Opened",
@@ -353,6 +415,7 @@ async def get_active_trades():
                 entry_price=float(ev["ep"]) if ev["ep"] is not None else None,
                 sl_price=float(ev["sl"]) if ev["sl"] is not None else None,
                 tp_price=float(ev["tp"]) if ev["tp"] is not None else None,
+                current_sl_price=current_sl,
             ))
         except Exception as e:
             print(f"⚠️ Error building TradeStatus for {ev.get('trade_id')}: {e}", file=sys.stderr)
@@ -361,11 +424,11 @@ async def get_active_trades():
 @app.get("/edge_signals", response_model=List[EdgeSignalOut],
          summary="Signals stored by edge-scanner (edge_signals table)")
 async def get_edge_signals(
-    signal_type: Optional[str] = Query(None, description="e.g. OS_CROSSOVER"),
+    signal_type: Optional[str] = Query(None, description="Only this signal type, e.g. OS_CROSSOVER (OB_CROSSOVER | OB_CROSSUNDER | OS_CROSSOVER | OS_CROSSUNDER)"),
     tier: Optional[str] = Query(None, description="GOLDEN | SILVER | PLATINUM (comma separated for several)"),
-    source: Optional[str] = Query("live", description="live | historical | all"),
-    hours: int = Query(24, ge=1, le=48),
-    limit: int = Query(500, ge=1, le=2000),
+    source: Optional[str] = Query("live", description="live = found by the running scanner | historical = back-filled | all = both"),
+    hours: int = Query(24, ge=1, le=48, description="Look back this many hours from now, by bar time (max 48: the scanner purges older live rows)"),
+    limit: int = Query(500, ge=1, le=2000, description="Max signals to return, newest first"),
 ):
     tiers = [t.strip().upper() for t in tier.split(",") if t.strip()] if tier else None
     if tiers:
@@ -427,6 +490,16 @@ def _build_metrics(t: Dict[str, Any]) -> Optional[TradeMetricsOut]:
     return TradeMetricsOut(**asdict(m)) if m is not None else None
 
 
+def _current_sl_from_events(t: Dict[str, Any]) -> Optional[float]:
+    """Last SLMoved.new_sl of the trade, else its initial stop-loss."""
+    for e in reversed(t.get("events") or []):
+        if e.get("event_type") == "SLMoved":
+            new_sl = (e.get("metadata") or {}).get("new_sl")
+            if new_sl is not None:
+                return float(new_sl)
+    return _to_float(t["sl"])
+
+
 def _build_trade_history(t: Dict[str, Any], include_events: bool) -> TradeHistory:
     return TradeHistory(
         trade_id=t["trade_id"],
@@ -437,6 +510,7 @@ def _build_trade_history(t: Dict[str, Any], include_events: bool) -> TradeHistor
         entry_price=_to_float(t["ep"]),
         sl_price=_to_float(t["sl"]),
         tp_price=_to_float(t["tp"]),
+        current_sl_price=_current_sl_from_events(t),
         status=t["terminal_type"] or "Open",
         entry_fill_price=_to_float(t["entry_fill_price"]),
         exit_price=_to_float(t["exit_price"]),
@@ -491,7 +565,7 @@ async def get_trades_history(
     response_model=TradeHistory,
     summary="One trade with its full event chain",
 )
-async def get_trade_history(trade_id: str):
+async def get_trade_history(trade_id: str = Path(..., description="Trade id as returned by /active_trades or /trades_history, e.g. 'BTCUSDT_20260115T093000_real'.")):
     db = await _get_db()
     trades = await db.get_trades_history(limit=1, trade_id=trade_id, include_events=True)
     if not trades:
@@ -523,23 +597,29 @@ _stats_cache: Dict[Tuple[str, int, Optional[float]], Tuple[float, _StatsContext]
 
 
 class MetricResponse(BaseModel):
-    metric: str
-    value: Optional[Union[StrictInt, StrictFloat]]   # null when it cannot be computed (e.g. Sharpe with no variance)
-    unit: str
-    target: str                                      # "virtual" | "real" | "all"
-    year: int
-    trades_count: int
-    start_equity: float
-    start_equity_source: str
-    details: Dict[str, Any] = {}
+    metric: str = Field(..., description="Metric name, e.g. 'pnl', 'wr', 'sharpe'.")
+    value: Optional[Union[StrictInt, StrictFloat]] = Field(..., description="The metric value in `unit`; null when it cannot be computed (e.g. Sharpe with no variance).")
+    unit: str = Field(..., description="Unit of value: USDT, %, trades, trades/month, ratio ...")
+    target: str = Field(..., description='Which trades were evaluated: "virtual", "real" or "all" (real + virtual combined).')
+    year: int = Field(..., description="Calendar year (UTC) the statistics cover; they restart on 1 January.")
+    trades_count: int = Field(..., description="Closed trades of that year that the metric is built on.")
+    start_equity: float = Field(..., description="Account equity (USDT) at the start of the year used for returns and drawdown.")
+    start_equity_source: str = Field(..., description="Where start_equity came from: query_param | virtual_balance_usdt | mainnet_balance_minus_ytd_pnl | "
+                                                     "virtual_balance_usdt+mainnet_balance_minus_real_ytd_pnl.")
+    details: Dict[str, Any] = Field(default_factory=dict, description="Extra numbers specific to this metric (e.g. wins/losses, start_equity/end_equity).")
 
 
 class StatsResponse(BaseModel):
-    target: str
-    year: int
-    start_equity_source: str
-    excluded_trades: int       # closed trades left out: PnL could not be determined (see /trades_history notes)
-    stats: Dict[str, Any]
+    target: str = Field(..., description='Which trades were evaluated: "virtual", "real" or "all".')
+    year: int = Field(..., description="Calendar year (UTC) covered.")
+    start_equity_source: str = Field(..., description="Where the start equity came from (see MetricResponse.start_equity_source).")
+    excluded_trades: int = Field(..., description="Closed trades left out because their PnL could not be determined (see /trades_history notes).")
+    stats: Dict[str, Any] = Field(..., description=(
+        "All statistics (PortfolioStats): trades_count, wins, losses (pnl <= 0), pnl (USDT before fees), fees_usdt, net_pnl (pnl - fees), "
+        "start_equity, end_equity, win_rate_pct, monthly_trades_rate, equity_percent, max_dd_percent, max_dd_usdt, avg_gain_pct, avg_loss_pct "
+        "(mean per-trade return on account equity, %), avg_win_usdt, avg_loss_usdt, er_usdt (expected USDT per trade), rr (avg win / |avg loss|), "
+        "cagr_pct, calmar, sharpe, sortino, trade_mode (1 real / 0 paper), rdyn_pct (risk per trade, %), duration_days, first_close, last_close, "
+        "current_loss_streak."))
 
 
 def _current_year() -> int:
@@ -691,10 +771,10 @@ def _metric_route(
 
 
 _metric_route("/pnl", "pnl", "USDT", lambda s: s.pnl,
-              "Year-to-date net PnL (USDT), after fees — aggregate over all closed trades",
+              "Year-to-date PnL (USDT), BEFORE fees (fees are in details of /stats as fees_usdt / net_pnl) — aggregate over all closed trades",
               details=lambda s: {"start_equity": s.start_equity, "end_equity": s.end_equity})
 _metric_route("/wr", "wr", "%", lambda s: s.win_rate_pct,
-              "Year-to-date win rate (% of trades with net PnL > 0)",
+              "Year-to-date win rate (% of trades with PnL > 0, fees not considered)",
               details=lambda s: {"wins": s.wins, "losses": s.losses})
 _metric_route("/total_trades_count", "total_trades_count", "trades", lambda s: s.trades_count,
               "Number of trades closed this year", integer=True)
@@ -811,24 +891,26 @@ class TickerIn(BaseModel):
 
 class SetTickersRequest(BaseModel):
     # Bare strings are accepted too: ["BTCUSDT", {"symbol": "ETHUSDT", "pair_type": "newcomer"}]
-    tickers: List[Union[TickerIn, str]] = Field(..., min_length=1, max_length=2000)
+    tickers: List[Union[TickerIn, str]] = Field(..., min_length=1, max_length=2000,
+        description="The COMPLETE desired watch list (1-2000 items): objects {symbol, pair_type, color} or bare symbol strings. "
+                    "Replaces the previous list; duplicates are collapsed (first wins).")
 
 
 class TickerOut(BaseModel):
-    symbol: str
-    pair_type: str
-    color: Optional[str] = None
+    symbol: str = Field(..., description='Binance symbol, e.g. "BTCUSDT".')
+    pair_type: str = Field(..., description='travis pair type, e.g. "filtered" or "newcomer".')
+    color: Optional[str] = Field(None, description="travis watchlist colour, if any.")
 
 
 class TickersResponse(BaseModel):
-    scan_id: Optional[int] = None
-    scanned_at: Optional[datetime] = None   # naive local time of the scanner host
-    count: int
-    tickers: List[TickerOut]
+    scan_id: Optional[int] = Field(None, description="Id of the scan row these tickers come from (higher = newer); null when no scan is stored.")
+    scanned_at: Optional[datetime] = Field(None, description="When that scan was stored (naive local time of the scanner host).")
+    count: int = Field(..., description="Number of tickers returned.")
+    tickers: List[TickerOut] = Field(..., description="The watch list.")
 
 
 @app.get("/tickers", response_model=TickersResponse, summary="Tickers edge-scanner is scanning (latest scan)")
-async def get_tickers(pair_type: Optional[str] = Query(None, description="Only this pair type, e.g. filtered")):
+async def get_tickers(pair_type: Optional[str] = Query(None, description="Only tickers of this pair type, e.g. filtered or newcomer")):
     """Pairs of the most recent row of scanner_results_l1 (what edge-scanner watches).
     Empty list when no scan has been stored yet."""
     try:
@@ -848,7 +930,10 @@ async def get_tickers(pair_type: Optional[str] = Query(None, description="Only t
 
 
 @app.post("/tickers", response_model=TickersResponse, summary="Set the tickers edge-scanner should scan (replaces the list)")
-async def set_tickers(body: SetTickersRequest, x_api_key: Optional[str] = Header(None)):
+async def set_tickers(
+    body: SetTickersRequest,
+    x_api_key: Optional[str] = Header(None, description="Shared secret; required only when TICKERS_WRITE_KEY is set on the server."),
+):
     """Stores `tickers` as a NEW scan row, which becomes the latest scan and so the
     complete watch list: pairs not in the request stop being watched (after
     edge-scanner's grace period). Duplicates are collapsed (first wins).
@@ -877,15 +962,65 @@ async def set_tickers(body: SetTickersRequest, x_api_key: Optional[str] = Header
     )
 
 
-@app.get("/help", response_model=List[HelpEndpoint], summary="List all available API endpoints")
+def _ref_name(schema: Dict[str, Any]) -> Optional[str]:
+    ref = schema.get("$ref")
+    return ref.split("/")[-1] if ref else None
+
+
+def _schema_type(schema: Dict[str, Any]) -> str:
+    if "$ref" in schema:
+        return _ref_name(schema) or "object"
+    if "enum" in schema:
+        return "enum(" + "|".join(str(v) for v in schema["enum"]) + ")"
+    for key in ("anyOf", "oneOf"):
+        if key in schema:
+            parts = [_schema_type(x) for x in schema[key] if x.get("type") != "null"]
+            return " | ".join(parts) or "any"
+    t = schema.get("type", "any")
+    if t == "array":
+        return f"array[{_schema_type(schema.get('items', {}))}]"
+    return str(t)
+
+
+def _help_parameters(spec: Dict[str, Any], operation: Dict[str, Any]) -> List[HelpParameter]:
+    """Query/path/header parameters and JSON body fields of one operation, read from the OpenAPI schema
+    (which is where the Field/Query descriptions end up), so /help can't drift from /docs."""
+    out: List[HelpParameter] = []
+    for prm in operation.get("parameters", []):
+        sch = prm.get("schema", {})
+        out.append(HelpParameter(
+            name=prm["name"], location=prm["in"], type=_schema_type(sch),
+            required=bool(prm.get("required")), default=sch.get("default"),
+            description=prm.get("description") or sch.get("description"),
+        ))
+    body = (operation.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema"))
+    if body:
+        model = spec.get("components", {}).get("schemas", {}).get(_ref_name(body) or "", {})
+        required = set(model.get("required", []))
+        for name, sch in model.get("properties", {}).items():
+            out.append(HelpParameter(
+                name=name, location="body", type=_schema_type(sch), required=name in required,
+                default=sch.get("default"), description=sch.get("description"),
+            ))
+    return out
+
+
+@app.get("/help", response_model=List[HelpEndpoint], summary="List all available API endpoints and their parameters")
 async def help_endpoints():
-    """Built from the app's registered routes at request time, so it can't
-    drift out of date when endpoints are added."""
+    """Built from the app's OpenAPI schema at request time, so it can't drift out of date when
+    endpoints or variables are added (routers mounted with include_router are covered too).
+    Each endpoint lists every parameter (query / path / header) and JSON body field with its
+    type, default and meaning."""
+    spec = app.openapi()
     endpoints: List[HelpEndpoint] = []
-    for route in app.routes:
-        if not isinstance(route, APIRoute) or not route.include_in_schema:
-            continue
-        description = route.summary or (route.endpoint.__doc__ or "").strip().split("\n")[0]
-        for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
-            endpoints.append(HelpEndpoint(method=method, path=route.path, description=description))
+    for path, item in spec.get("paths", {}).items():
+        for method in ("get", "post", "put", "patch", "delete"):
+            operation = item.get(method)
+            if operation is None:
+                continue
+            description = operation.get("summary") or (operation.get("description") or "").strip().split("\n")[0]
+            endpoints.append(HelpEndpoint(
+                method=method.upper(), path=path, description=description,
+                parameters=_help_parameters(spec, operation),
+            ))
     return endpoints

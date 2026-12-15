@@ -25,7 +25,7 @@ Routes:
   - /bt/signals/{id}     one signal with its full payload (all indicator values)
   - /bt/summary          counts grouped by symbol | signal_type | tier | timeframe | day
   - /health              DB ping
-  - /help                lists every route
+  - /help                lists every route with the name, type, default and meaning of every parameter
 """
 
 from __future__ import annotations
@@ -39,9 +39,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional
 
 import asyncpg
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Path, Query
 from fastapi.routing import APIRoute
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from signals_db_async import SignalsDB
 
@@ -69,52 +69,62 @@ _BT_ONLY = "payload ? 'donchian_1w'"
 # Models
 # ---------------------------------------------------------------------------
 class BtSignalOut(BaseModel):
-    id: int
-    symbol: str
-    signal_type: str
-    timeframe: str
-    mlmi: float                                  # MLMI prediction (stored in the legacy "rsi" column)
-    close_price: float
-    bar_time: datetime                           # bar OPEN time, UTC
-    source: str
-    tier: Optional[str] = None                   # GOLDEN | SILVER | PLATINUM
-    strong_bullish_bars_ago: Optional[int] = None
-    zvol_cluster: Optional[str] = None
-    supertrend_uptrend: Optional[bool] = None
-    donchian_bullish: Optional[bool] = None      # intraday Donchian on the signal bar
-    donchian_1w_bullish: Optional[bool] = None   # weekly gate (always true for BT rows)
-    created_at: datetime
+    id: int = Field(..., description="Row id in edge_signals; use it with /bt/signals/{id}.")
+    symbol: str = Field(..., description="Binance symbol, e.g. 'BTCUSDT'.")
+    signal_type: str = Field(..., description="OB_CROSSOVER | OB_CROSSUNDER | OS_CROSSOVER | OS_CROSSUNDER (overbought/oversold MLMI crosses).")
+    timeframe: str = Field(..., description="Bar size, e.g. '15-MINUTE'.")
+    mlmi: float = Field(..., description="MLMI prediction value at the signal bar (stored in the legacy 'rsi' column).")
+    close_price: float = Field(..., description="Close of the signal bar, USDT.")
+    bar_time: datetime = Field(..., description="OPEN time of the signal bar, UTC.")
+    source: str = Field(..., description="Always 'historical' here: BT rows are back-tested, not live.")
+    tier: Optional[str] = Field(None, description="GOLDEN | SILVER | PLATINUM; null = untiered signal type.")
+    strong_bullish_bars_ago: Optional[int] = Field(None, description="Bars since the last strong bullish Z-volume bar; null if none.")
+    zvol_cluster: Optional[str] = Field(None, description="Z-volume cluster label of the signal bar, if recorded.")
+    supertrend_uptrend: Optional[bool] = Field(None, description="True when SuperTrend was in an uptrend on the signal bar.")
+    donchian_bullish: Optional[bool] = Field(None, description="Intraday Donchian channel bullish flag on the signal bar.")
+    donchian_1w_bullish: Optional[bool] = Field(None, description="Weekly Donchian gate (always true for BT rows).")
+    created_at: datetime = Field(..., description="When the row was written to Postgres.")
 
 
 class BtSignalDetail(BtSignalOut):
-    payload: Dict[str, Any]
+    payload: Dict[str, Any] = Field(..., description="Full stored payload: every indicator value computed for the signal.")
 
 
 class BtSignalsResponse(BaseModel):
-    count: int                                   # rows in this page
-    total: int                                   # rows matching the filters
-    limit: int
-    offset: int
-    signals: List[BtSignalOut]
+    count: int = Field(..., description="Rows in this page.")
+    total: int = Field(..., description="Rows matching the filters (all pages); page with limit/offset until offset >= total.")
+    limit: int = Field(..., description="Page size that was applied.")
+    offset: int = Field(..., description="Rows skipped before this page.")
+    signals: List[BtSignalOut] = Field(..., description="The signals of this page.")
 
 
 class BtSummaryRow(BaseModel):
-    key: str
-    count: int
-    first_bar_time: datetime
-    last_bar_time: datetime
+    key: str = Field(..., description="Value of the group_by field (symbol, signal type, tier or 'none', timeframe, or YYYY-MM-DD day).")
+    count: int = Field(..., description="Signals in this group.")
+    first_bar_time: datetime = Field(..., description="Earliest signal bar in the group (UTC).")
+    last_bar_time: datetime = Field(..., description="Latest signal bar in the group (UTC).")
 
 
 class BtSummaryResponse(BaseModel):
-    group_by: str
-    total: int
-    rows: List[BtSummaryRow]
+    group_by: str = Field(..., description="The grouping that was applied.")
+    total: int = Field(..., description="Sum of count over the returned rows.")
+    rows: List[BtSummaryRow] = Field(..., description="Groups, most signals first (newest day first for group_by=day).")
+
+
+class HelpParameter(BaseModel):
+    name: str = Field(..., description="Parameter or body-field name.")
+    location: str = Field(..., description="'query', 'path', 'header' or 'body'.")
+    type: str = Field(..., description="Value type, e.g. integer, string, boolean, enum(a|b).")
+    required: bool = Field(..., description="True if the call fails without it.")
+    default: Optional[Any] = Field(None, description="Value used when omitted.")
+    description: Optional[str] = Field(None, description="What the variable means, units and allowed values.")
 
 
 class HelpEndpoint(BaseModel):
-    method: str
-    path: str
-    description: str
+    method: str = Field(..., description="HTTP method.")
+    path: str = Field(..., description="URL path; {name} marks a path parameter.")
+    description: str = Field(..., description="What the endpoint does.")
+    parameters: List[HelpParameter] = Field(default_factory=list, description="Every query/path/header parameter and body field with type, default and meaning.")
 
 
 # ---------------------------------------------------------------------------
@@ -227,17 +237,17 @@ def _check_origin(origin: str) -> str:
 # ---------------------------------------------------------------------------
 @app.get("/bt/signals", response_model=BtSignalsResponse, summary="Signals found by EDGEScannerBT")
 async def get_bt_signals(
-    symbol: Optional[str] = Query(None, description="e.g. BTCUSDT (comma separated for several)"),
+    symbol: Optional[str] = Query(None, description="Only this Binance symbol, e.g. BTCUSDT (comma separated for several)"),
     signal_type: Optional[str] = Query(None, description="OB_CROSSOVER | OB_CROSSUNDER | OS_CROSSOVER | OS_CROSSUNDER (comma separated)"),
     tier: Optional[str] = Query(None, description="GOLDEN | SILVER | PLATINUM (comma separated)"),
-    timeframe: Optional[str] = Query(None, description="e.g. 15-MINUTE"),
+    timeframe: Optional[str] = Query(None, description="Bar size, e.g. 15-MINUTE (comma separated for several)"),
     since: Optional[datetime] = _SINCE_Q,
     until: Optional[datetime] = _UNTIL_Q,
     days: Optional[int] = _DAYS_Q,
     origin: str = _ORIGIN_Q,
-    order: Literal["desc", "asc"] = Query("desc", description="by bar_time"),
-    limit: int = Query(500, ge=1, le=MAX_LIMIT),
-    offset: int = Query(0, ge=0, le=1_000_000),
+    order: Literal["desc", "asc"] = Query("desc", description="Sort direction by bar_time: desc = newest first, asc = oldest first"),
+    limit: int = Query(500, ge=1, le=MAX_LIMIT, description="Page size (max 5000)"),
+    offset: int = Query(0, ge=0, le=1_000_000, description="Rows to skip, for paging"),
 ):
     """Newest first by default. `total` is the number of rows matching the filters, so a client can page with
     limit/offset until offset >= total."""
@@ -263,7 +273,7 @@ async def get_bt_signals(
 
 
 @app.get("/bt/signals/{signal_id}", response_model=BtSignalDetail, summary="One BT signal with its full payload")
-async def get_bt_signal(signal_id: int, origin: str = _ORIGIN_Q):
+async def get_bt_signal(signal_id: int = Path(..., description="Row id of the signal, as returned in `id` by /bt/signals."), origin: str = _ORIGIN_Q):
     cond = "id = $1 AND source = 'historical'" + (f" AND {_BT_ONLY}" if _check_origin(origin) == "bt" else "")
     try:
         db = await _db()
@@ -294,16 +304,16 @@ _GROUP_EXPR = {
 
 @app.get("/bt/summary", response_model=BtSummaryResponse, summary="BT signal counts grouped by symbol / type / tier / timeframe / day")
 async def get_bt_summary(
-    group_by: Literal["symbol", "signal_type", "tier", "timeframe", "day"] = Query("symbol"),
-    symbol: Optional[str] = Query(None, description="comma separated"),
-    signal_type: Optional[str] = Query(None, description="comma separated"),
-    tier: Optional[str] = Query(None, description="comma separated"),
-    timeframe: Optional[str] = Query(None),
+    group_by: Literal["symbol", "signal_type", "tier", "timeframe", "day"] = Query("symbol", description="What to count signals by"),
+    symbol: Optional[str] = Query(None, description="Only these Binance symbols, e.g. BTCUSDT (comma separated)"),
+    signal_type: Optional[str] = Query(None, description="OB_CROSSOVER | OB_CROSSUNDER | OS_CROSSOVER | OS_CROSSUNDER (comma separated)"),
+    tier: Optional[str] = Query(None, description="GOLDEN | SILVER | PLATINUM (comma separated)"),
+    timeframe: Optional[str] = Query(None, description="Bar size, e.g. 15-MINUTE (comma separated)"),
     since: Optional[datetime] = _SINCE_Q,
     until: Optional[datetime] = _UNTIL_Q,
     days: Optional[int] = _DAYS_Q,
     origin: str = _ORIGIN_Q,
-    limit: int = Query(200, ge=1, le=MAX_LIMIT),
+    limit: int = Query(200, ge=1, le=MAX_LIMIT, description="Max groups to return"),
 ):
     """Most signals first (for group_by=day: newest day first)."""
     w = _build_where(symbol=symbol, signal_type=signal_type, tier=tier, timeframe=timeframe,
@@ -329,6 +339,7 @@ async def get_bt_summary(
 
 @app.get("/health", summary="Postgres ping")
 async def health():
+    """Response: status ("ok" | "degraded"), postgres {status: "connected" | "failed", detail: error text or null}."""
     try:
         db = await _db()
         async with db.pool.acquire() as conn:
@@ -338,16 +349,64 @@ async def health():
     return {"status": "ok", "postgres": {"status": "connected", "detail": None}}
 
 
-@app.get("/help", response_model=List[HelpEndpoint], summary="List all available API endpoints")
+def _ref_name(schema: Dict[str, Any]) -> Optional[str]:
+    ref = schema.get("$ref")
+    return ref.split("/")[-1] if ref else None
+
+
+def _schema_type(schema: Dict[str, Any]) -> str:
+    if "$ref" in schema:
+        return _ref_name(schema) or "object"
+    if "enum" in schema:
+        return "enum(" + "|".join(str(v) for v in schema["enum"]) + ")"
+    for key in ("anyOf", "oneOf"):
+        if key in schema:
+            parts = [_schema_type(x) for x in schema[key] if x.get("type") != "null"]
+            return " | ".join(parts) or "any"
+    t = schema.get("type", "any")
+    if t == "array":
+        return f"array[{_schema_type(schema.get('items', {}))}]"
+    return str(t)
+
+
+def _help_parameters(spec: Dict[str, Any], operation: Dict[str, Any]) -> List[HelpParameter]:
+    """Parameters and JSON body fields of one operation, read from the OpenAPI schema."""
+    out: List[HelpParameter] = []
+    for prm in operation.get("parameters", []):
+        sch = prm.get("schema", {})
+        out.append(HelpParameter(
+            name=prm["name"], location=prm["in"], type=_schema_type(sch),
+            required=bool(prm.get("required")), default=sch.get("default"),
+            description=prm.get("description") or sch.get("description"),
+        ))
+    body = operation.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema")
+    if body:
+        model = spec.get("components", {}).get("schemas", {}).get(_ref_name(body) or "", {})
+        required = set(model.get("required", []))
+        for name, sch in model.get("properties", {}).items():
+            out.append(HelpParameter(
+                name=name, location="body", type=_schema_type(sch), required=name in required,
+                default=sch.get("default"), description=sch.get("description"),
+            ))
+    return out
+
+
+@app.get("/help", response_model=List[HelpEndpoint], summary="List all available API endpoints and their parameters")
 async def help_endpoints():
-    """Built from the registered routes at request time, so it can't drift out of date."""
+    """Built from the OpenAPI schema at request time, so it can't drift out of date. Each endpoint lists
+    every parameter (query / path / header) and body field with its type, default and meaning."""
+    spec = app.openapi()
     endpoints: List[HelpEndpoint] = []
-    for route in app.routes:
-        if not isinstance(route, APIRoute) or not route.include_in_schema:
-            continue
-        description = route.summary or (route.endpoint.__doc__ or "").strip().split("\n")[0]
-        for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
-            endpoints.append(HelpEndpoint(method=method, path=route.path, description=description))
+    for path, item in spec.get("paths", {}).items():
+        for method in ("get", "post", "put", "patch", "delete"):
+            operation = item.get(method)
+            if operation is None:
+                continue
+            description = operation.get("summary") or (operation.get("description") or "").strip().split("\n")[0]
+            endpoints.append(HelpEndpoint(
+                method=method.upper(), path=path, description=description,
+                parameters=_help_parameters(spec, operation),
+            ))
     return endpoints
 
 

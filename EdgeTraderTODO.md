@@ -2,6 +2,7 @@
 
 ## Top Priority
 
+- [ ] Bug: Two opened trades for the same ticker
 - [ ] Update SL button
 - [X] ~~*Change to 15 losses*~~ [2026-12-12]
 - [X] ~~*Show only filled trades option*~~ [2026-12-12]
