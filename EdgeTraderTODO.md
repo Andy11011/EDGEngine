@@ -3,7 +3,7 @@
 ## Top Priority
 
 - [ ] Bug: Two opened trades for the same ticker
-- [ ] Update SL button
+- [X] ~~*Update SL button*~~ [2026-12-15]
 - [X] ~~*Change to 15 losses*~~ [2026-12-12]
 - [X] ~~*Show only filled trades option*~~ [2026-12-12]
 - [X] ~~*OS Crossunder as an exit signal*~~ [2026-12-08]

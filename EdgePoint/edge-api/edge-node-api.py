@@ -39,7 +39,7 @@ Everything it serves comes from Postgres:
   - /tickers           — GET: pairs edge-scanner watches (latest row of
                          scanner_results_l1); POST: replace that list (TravisScanner).
   - /update_sl         — POST: move the stop-loss of an open trade by hand; GET
-                         /update_sl/{request_id}: its outcome (sl_update_api.py).
+                         /update_sl/{request_id}: its outcome (implemented directly in this module).
   - /help              — lists every route this service exposes, with the name, type,
                          default and meaning of every parameter and body field.
 
@@ -50,6 +50,7 @@ Query(description=...), so the same text shows up in /docs, /openapi.json and /h
 from __future__ import annotations
 
 import os
+import asyncio
 import re
 import sys
 import time
@@ -60,11 +61,11 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query
 from fastapi.routing import APIRoute
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictFloat, StrictInt, field_validator
 
 from portfolio_metrics import ClosedTrade, PortfolioStats, compute_portfolio_stats
 from trade_metrics import compute_trade_metrics
-from sl_update_api import build_router as build_sl_update_router
 from trades_db_async import TradeEventsDB
 
 app = FastAPI()
@@ -216,8 +217,154 @@ async def _require_sl_key(x_api_key: Optional[str] = Header(None, description="S
         raise HTTPException(status_code=401, detail="Missing or invalid X-API-Key")
 
 
-app.include_router(build_sl_update_router(get_db=_get_db, dependencies=[Depends(_require_sl_key)]))
 
+
+# ---------------------------------------------------------------------------
+# /update_sl — move the stop-loss of an open trade.
+# The API writes a request to Postgres; the owning real/virtual node performs
+# the venue operation and records the result. No direct exchange access here.
+# ---------------------------------------------------------------------------
+FINAL_STATUSES = ("applied", "rejected", "failed")
+HTTP_BY_STATUS = {"applied": 200, "processing": 202, "pending": 202, "rejected": 409, "failed": 502}
+
+
+class SLUpdateRequest(BaseModel):
+    trade_id: str = Field(
+        ...,
+        description="Id of the trade whose stop-loss should move, as returned by /active_trades "
+                    "(e.g. 'BTCUSDT_20260115T093000_real'). The trade must be open with its entry filled.",
+        examples=["BTCUSDT_20260115T093000_real"],
+    )
+    new_sl: float = Field(
+        ...,
+        gt=0,
+        description="The new stop-loss trigger price, in quote currency (USDT). For a long it must be "
+                    "at or above the INITIAL stop-loss (the one the position size was calculated from) "
+                    "and below the current market price; it is rounded to the instrument's tick size. "
+                    "A SELL/short trade mirrors this (at or below the initial SL, above the price).",
+        examples=[101.25],
+    )
+    wait_seconds: float = Field(
+        10.0,
+        ge=0,
+        le=30,
+        description="How long (seconds) the call waits for the node to finish moving the order before "
+                    "answering. If it is not finished in time you get HTTP 202 with status 'processing'; "
+                    "poll GET /update_sl/{request_id}. 0 = answer immediately.",
+    )
+
+
+class SLUpdateResponse(BaseModel):
+    request_id: int = Field(..., description="Id of the request row in sl_update_requests; use it with GET /update_sl/{request_id}.")
+    trade_id: str = Field(..., description="The trade the request was for.")
+    target: Optional[str] = Field(None, description="Execution path of the trade: 'real' (live Binance) or 'virtual' (sandbox).")
+    status: str = Field(
+        ...,
+        description="'pending' = node has not seen it yet; 'processing' = node accepted it and is swapping the order; "
+                    "'applied' = the new stop-loss is live on the venue; 'rejected' = refused, nothing changed (see message); "
+                    "'failed' = accepted but the swap did not complete (see message) — check the trade, a failed swap can "
+                    "leave the position exited at market.",
+    )
+    message: Optional[str] = Field(None, description="Human-readable explanation of the status (reason for a refusal or failure).")
+    initial_sl: Optional[float] = Field(None, description="Stop-loss the position size was calculated from; lower bound for new_sl on a long.")
+    previous_sl: Optional[float] = Field(None, description="Stop-loss that was resting when the request was made.")
+    requested_sl: float = Field(..., description="The stop-loss you asked for.")
+    applied_sl: Optional[float] = Field(None, description="Stop-loss now live on the venue (after tick-size rounding). Only set when status is 'applied'.")
+
+
+
+def _dump(model: BaseModel) -> Dict[str, Any]:
+    return model.model_dump() if hasattr(model, "model_dump") else model.dict()
+
+
+def _sl_update_response(row: Dict[str, Any], ctx: Optional[Dict[str, Any]]) -> JSONResponse:
+    body = SLUpdateResponse(
+        request_id=row["id"],
+        trade_id=row["trade_id"],
+        target=row.get("target"),
+        status=row["status"],
+        message=row.get("message"),
+        initial_sl=ctx["initial_sl"] if ctx else None,
+        previous_sl=ctx["current_sl"] if ctx else None,
+        requested_sl=row["new_sl"],
+        applied_sl=row.get("applied_sl"),
+    )
+    return JSONResponse(status_code=HTTP_BY_STATUS.get(row["status"], 200), content=_dump(body))
+
+
+@app.post(
+    "/update_sl",
+    response_model=SLUpdateResponse,
+    summary="Move the stop-loss of an open trade",
+    description=(
+        "Moves the stop-loss of an OPEN trade (entry filled, not yet closed) to `new_sl`.\n\n"
+        "Rule for a long: `initial SL <= new_sl < current price`, and `new_sl` differs from the "
+        "stop-loss that is resting now. The initial SL is the one the position size was calculated from. "
+        "Binance spot cannot amend a stop order, so the node cancels the old one and places a new one; if "
+        "the new one is refused the position is exited at market rather than left unprotected.\n\n"
+        "Status codes: 200 applied; 202 still processing; 404 unknown trade; 409 trade not open / request "
+        "already in progress / refused by the node; 422 new_sl violates the rule; 502 the swap failed."
+    ),
+    responses={
+        202: {"model": SLUpdateResponse, "description": "Accepted, not finished within wait_seconds."},
+        404: {"description": "No trade with this trade_id."},
+        409: {"description": "Trade is not open, a request is already in progress, or the node refused (see message)."},
+        422: {"description": "new_sl is below the initial SL (above it for a SELL)."},
+        502: {"model": SLUpdateResponse, "description": "The node accepted it but the order swap failed."},
+    },
+    dependencies=[Depends(_require_sl_key)],
+)
+async def update_sl(body: SLUpdateRequest) -> JSONResponse:
+    db = await _get_db()
+    ctx = await db.get_sl_context(body.trade_id)
+    if ctx is None:
+        raise HTTPException(status_code=404, detail=f"trade {body.trade_id!r} not found")
+    if ctx["terminal_type"] is not None:
+        raise HTTPException(status_code=409, detail=f"trade is already finished ({ctx['terminal_type']})")
+    if not ctx["filled"]:
+        raise HTTPException(status_code=409, detail="entry is not filled yet; the stop-loss can only be moved on an open position")
+    if ctx["initial_sl"] is None:
+        raise HTTPException(status_code=409, detail="this trade has no stop-loss")
+
+    initial_sl, current_sl = float(ctx["initial_sl"]), float(ctx["current_sl"])
+    long = str(ctx["side"]).upper() == "BUY"
+    if (body.new_sl < initial_sl) if long else (body.new_sl > initial_sl):
+        raise HTTPException(
+            status_code=422,
+            detail=f"new_sl {body.new_sl} is {'below' if long else 'above'} the initial stop-loss {initial_sl}",
+        )
+    if body.new_sl == current_sl:
+        raise HTTPException(status_code=409, detail=f"the stop-loss is already at {current_sl}")
+
+    request_id = await db.enqueue_sl_update_request(body.trade_id, ctx["target"], body.new_sl, source="api")
+    if request_id is None:
+        raise HTTPException(status_code=409, detail="another stop-loss update for this trade is still in progress")
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + body.wait_seconds
+    row = await db.get_sl_update_request(request_id)
+    while row is not None and row["status"] not in FINAL_STATUSES and loop.time() < deadline:
+        await asyncio.sleep(0.25)
+        row = await db.get_sl_update_request(request_id)
+    return _sl_update_response(row, ctx)
+
+
+@app.get(
+    "/update_sl/{request_id}",
+    response_model=SLUpdateResponse,
+    summary="Outcome of a stop-loss update request",
+    description="Returns the current status of a request made with POST /update_sl (see its `status` field).",
+    dependencies=[Depends(_require_sl_key)],
+)
+async def get_update_sl(
+    request_id: int = Path(..., description="Id returned by POST /update_sl."),
+) -> JSONResponse:
+    db = await _get_db()
+    row = await db.get_sl_update_request(request_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"request {request_id} not found")
+    ctx = await db.get_sl_context(row["trade_id"])
+    return _sl_update_response(row, ctx)
 
 def _heartbeat_stale(hb: Optional[Dict[str, Any]], max_age_seconds: float = 60.0) -> bool:
     if hb is None or hb.get("updated_at") is None:
