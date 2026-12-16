@@ -45,6 +45,8 @@ PROTECTION_CANCEL_TIMEOUT_S = 15.0
 # Reasons written to trade_events (cancel_reason / close_reason).
 REASON_TARGET_BEFORE_FILL = "target_before_fill"   # target reached while the entry was still pending
 REASON_SL_UPDATE_FAILED = "sl_update_failed_exit"  # the replacement SL of a manual SL update was refused -> exit at market
+STRATEGY_NAME = "classic"
+
 REASON_PRICE_BEYOND_SL = "price_beyond_sl"         # entry skipped: price already at/through the stop-loss
 REASON_NO_ENTRY_PRICE = "no_price_for_entry_check" # entry skipped: no quote arrived (only if EDGE_ENTRY_ON_NO_PRICE=cancel)
 REASON_PROTECTION_FAILED = "protection_failed_exit"  # SL/TP rejected after the entry filled -> exit at market
@@ -450,7 +452,7 @@ class TradeStrategy(Strategy):
                     fill_price=fill_price,
                     close_reason=close_reason,
                     cancel_reason=cancel_reason,
-                    metadata=metadata,
+                    metadata={"strategy": STRATEGY_NAME, **metadata},
                     target=self.config.target,
                 )
                 self.log.info(

@@ -1681,3 +1681,13 @@ Traceback (most recent call last):
   File "<frozen importlib._bootstrap_external>", line 1132, in get_code
   File "<frozen importlib._bootstrap_external>", line 1190, in get_data
 FileNotFoundError: [Errno 2] No such file or directory: '/app/main-api.py'
+
+//--------------------//
+//--------------------//
+//--------------------//
+
+So Nautilus runs one TradeStrategy instance per open trade. Each is added live 
+through controller.create_strategy(...) and removed when the trade ends 
+(node.trader.remove_strategy). Nautilus doesn't care which class an instance 
+comes from, as long as it is a Strategy subclass with its own strategy_id. 
+Yours already use strategy_id = trade_id.

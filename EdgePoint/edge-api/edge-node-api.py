@@ -49,6 +49,7 @@ Query(description=...), so the same text shows up in /docs, /openapi.json and /h
 
 from __future__ import annotations
 
+import json
 import os
 import asyncio
 import re
@@ -93,6 +94,7 @@ class TradeStatus(BaseModel):
     tp_price: Optional[float] = Field(..., description="Take-profit price in USDT; null if the trade has none.")
     current_sl_price: Optional[float] = Field(None, description="Stop-loss resting now, in USDT: the last stop-loss moved with POST /update_sl, "
                                                                 "or the initial one (sl_price) if it was never moved.")
+    strategy: Optional[str] = Field(None, description="Entry strategy that manages the trade: 'smart' or 'classic'. Null for trades opened before the strategy was recorded.")
 
 
 class TradeEventOut(BaseModel):
@@ -147,6 +149,7 @@ class TradeHistory(BaseModel):
     tp_price: Optional[float] = Field(..., description="Take-profit price, USDT.")
     current_sl_price: Optional[float] = Field(None, description="Stop-loss resting now (or at the end, for a finished trade), USDT: the last "
                                                                 "SLMoved value, else the initial sl_price.")
+    strategy: Optional[str] = Field(None, description="Entry strategy that managed the trade: 'smart' or 'classic'. Null for trades recorded before the strategy was stored.")
     status: Literal["Open", "Closed", "Cancelled"] = Field(..., description="Open = no terminal event yet; Closed = position exited; "
                                                                             "Cancelled = cancelled (check cancel_reason and entry_fill_price).")
     entry_fill_price: Optional[float] = Field(..., description="Price the entry filled at, USDT; null if the entry never filled.")
@@ -537,6 +540,71 @@ async def get_mainnet_usdt_balance():
     return BalanceResponse(source="mainnet", balance_usdt=float(hb["balance_usdt"]), available=True)
 
 
+# ---------------------------------------------------------------------------
+# /strategy — which entry strategy NEW trades use ('smart' by default).
+# Stored in trades_config.entry_strategy; the nodes read it when a trade opens,
+# so a change applies to the next trade without a restart. Trades already open
+# keep the strategy they started with. A message that carries its own "strategy"
+# field overrides this value for that one trade.
+# ---------------------------------------------------------------------------
+STRATEGY_WRITE_KEY = os.getenv("STRATEGY_WRITE_KEY") or None
+
+
+class StrategyResponse(BaseModel):
+    strategy: Literal["smart", "classic"] = Field(..., description="Entry strategy used for new trades.")
+    available: List[str] = Field(default_factory=lambda: ["smart", "classic"], description="Accepted values.")
+
+
+class SetStrategyRequest(BaseModel):
+    strategy: Literal["smart", "classic"] = Field("smart", description="'smart' (default): waits for a qualifying candle close, long only (shorts fall back to classic). "
+                                                                       "'classic': limit entry at EP.")
+
+
+def _meta_dict(raw: Any) -> Dict[str, Any]:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _strategy_from_events(events: Optional[List[Dict[str, Any]]]) -> Optional[str]:
+    """The strategy name recorded in the trade's first event metadata that has one."""
+    for e in events or []:
+        name = _meta_dict(e.get("metadata")).get("strategy")
+        if name:
+            return str(name)
+    return None
+
+
+@app.get("/strategy", response_model=StrategyResponse, summary="Entry strategy used for new trades")
+async def get_strategy():
+    try:
+        db = await _get_db()
+        cfg = await db.get_trades_config()
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Could not read strategy: {e}")
+    return StrategyResponse(strategy=cfg.get("entry_strategy") or "smart")
+
+
+@app.put("/strategy", response_model=StrategyResponse, summary="Set the entry strategy for new trades (smart | classic)")
+async def set_strategy(
+    body: SetStrategyRequest,
+    x_api_key: Optional[str] = Header(None, description="Shared secret; required only when STRATEGY_WRITE_KEY is set on the server."),
+):
+    """Applies to the NEXT trade of both nodes (real and virtual); open trades are not touched."""
+    if STRATEGY_WRITE_KEY and x_api_key != STRATEGY_WRITE_KEY:
+        raise HTTPException(status_code=401, detail="Missing or invalid X-API-Key")
+    try:
+        db = await _get_db()
+        cfg = await db.update_trades_config(entry_strategy=body.strategy)
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Could not update strategy: {e}")
+    print(f"💾 PUT /strategy: entry_strategy set to {cfg['entry_strategy']}", file=sys.stderr)
+    return StrategyResponse(strategy=cfg["entry_strategy"])
+
+
 @app.get("/active_trades", response_model=List[TradeStatus], summary="Currently open trades (Opened with no Closed/Cancelled yet)")
 async def get_active_trades():
     """Derived from trade_events (Opened without a later Closed/Cancelled),
@@ -563,6 +631,7 @@ async def get_active_trades():
                 sl_price=float(ev["sl"]) if ev["sl"] is not None else None,
                 tp_price=float(ev["tp"]) if ev["tp"] is not None else None,
                 current_sl_price=current_sl,
+                strategy=_meta_dict(ev.get("metadata")).get("strategy"),
             ))
         except Exception as e:
             print(f"⚠️ Error building TradeStatus for {ev.get('trade_id')}: {e}", file=sys.stderr)
@@ -658,6 +727,7 @@ def _build_trade_history(t: Dict[str, Any], include_events: bool) -> TradeHistor
         sl_price=_to_float(t["sl"]),
         tp_price=_to_float(t["tp"]),
         current_sl_price=_current_sl_from_events(t),
+        strategy=_strategy_from_events(t.get("events")),
         status=t["terminal_type"] or "Open",
         entry_fill_price=_to_float(t["entry_fill_price"]),
         exit_price=_to_float(t["exit_price"]),

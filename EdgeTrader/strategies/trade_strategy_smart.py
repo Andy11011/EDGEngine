@@ -485,7 +485,7 @@ class TradeStrategy(Strategy):
                     fill_price=fill_price,
                     close_reason=close_reason,
                     cancel_reason=cancel_reason,
-                    metadata=metadata,
+                    metadata={"strategy": STRATEGY_NAME, **metadata},
                     target=self.config.target,
                 )
                 self.log.info(

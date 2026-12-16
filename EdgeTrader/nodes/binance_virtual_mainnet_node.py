@@ -30,7 +30,7 @@ import asyncio
 import os
 import zlib
 import sys
-from typing import Dict
+from typing import Any, Dict
 from orphan_sweeper import sweep_orphans
 
 from nautilus_trader.adapters.binance import (
@@ -63,12 +63,12 @@ from scanner_signals import ENV_QUEUE_URL as SCANNER_QUEUE_ENV, listen_scanner_s
 
 from position_sizing import PositionSizingError, calculate_position_size
 from rdyn_sizing import resolve_risk_ratio
-from trade_strategy import TradeStrategy, TradeStrategyConfig
+from strategy_registry import resolve_strategy
 from trades_db_async import TradeEventsDB
 
 TARGET = "virtual"
 
-active_strategies: Dict[str, TradeStrategy] = {}
+active_strategies: Dict[str, Any] = {}
 
 # -----------------------------------------------------------------------------
 # Nautilus helper functions (formerly in node_common.py, now local)
@@ -253,7 +253,11 @@ async def listen_trade_events(
                         instrument_id = InstrumentId.from_str(ticker)
                         bar_type = BarType.from_str(f"{ticker}-{bar_interval}-LAST-EXTERNAL")
 
-                        config = TradeStrategyConfig(
+                        strategy_name, StrategyCls, ConfigCls = resolve_strategy(
+                            event_data.get("strategy"), sizing_config.get("entry_strategy"), side
+                        )
+                        print(f"🧭 [msg {msg_id}] strategy={strategy_name} for {trade_id}", file=sys.stderr)
+                        config = ConfigCls(
                             instrument_id=instrument_id,
                             bar_type=bar_type,
                             trade_id=trade_id,
@@ -266,7 +270,7 @@ async def listen_trade_events(
                             order_id_tag=zlib.crc32(trade_id.encode()).to_bytes(4, 'big').hex(),
                             target=TARGET,
                         )
-                        strategy = TradeStrategy(config, close_callback=make_close_callback(trade_id))
+                        strategy = StrategyCls(config, close_callback=make_close_callback(trade_id))
                         active_strategies[trade_id] = strategy
 
                         try:
