@@ -46,10 +46,11 @@ WHAT THIS TEST CHECKS, END TO END:
   6. The app is still healthy afterwards.
 
 STRATEGY-AWARE (classic | smart):
-  The node image bakes in one trading strategy at build time (ENV TRADE_STRATEGY,
-  see the node Dockerfiles). This test reads it from the running container
-  (detect_strategy(); EXPECT_TRADE_STRATEGY overrides; images without the variable
-  are classic) and checks the log lines THAT strategy produces:
+    The node image bakes in one trading strategy at build time (ENV TRADE_STRATEGY,
+    see the node Dockerfiles). This test reads it from the running container
+    (detect_strategy(); EXPECT_TRADE_STRATEGY overrides; when TRADE_STRATEGY is
+    unset/empty the node defaults to smart, matching detect_strategy's fallback)
+    and checks the log lines THAT strategy produces:
     classic: the entry is a resting limit order -> "Entry order accepted, awaiting
              fill"; cancelling cancels that order ("Order canceled: edge-<id>-entry").
     smart:   NO order exists until a qualifying 15-minute candle closes, so the trade
@@ -329,28 +330,46 @@ QUIET_WINDOW_S = 120           # smart: required time left in the current candle
 
 
 def detect_strategy():
-    """Which strategy this node image was built with: 'classic' or 'smart'.
+    """Which strategy this node image is running: 'classic' or 'smart'.
 
-    Order: EXPECT_TRADE_STRATEGY env override, then the TRADE_STRATEGY variable
-    baked into the image (ENV TRADE_STRATEGY=${STRATEGY} in the node Dockerfiles),
-    else 'classic' (images built before that variable existed were classic)."""
+    Order:
+      1. EXPECT_TRADE_STRATEGY env override.
+      2. TRADE_STRATEGY baked into the image (ENV TRADE_STRATEGY=${STRATEGY} in
+         the node Dockerfiles).
+      3. The most recent `TradeStrategy[<name>] started` line already present
+         in the container's logs (authoritative if a prior trade has run).
+      4. 'smart' — the node's own default when TRADE_STRATEGY is unset/empty.
+         (This used to fall back to 'classic'; the node's actual default is
+         smart, which caused a detected/actual mismatch in CI.)
+    """
     forced = os.environ.get("EXPECT_TRADE_STRATEGY", "").strip().lower()
     if forced:
         return forced
+
     out = subprocess.run(
         ["docker", "inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", CONTAINER_NAME],
         capture_output=True, text=True, check=False,
     )
     for line in (out.stdout or "").splitlines():
         if line.startswith("TRADE_STRATEGY="):
-            return line.split("=", 1)[1].strip().lower() or "classic"
-    return "classic"
+            value = line.split("=", 1)[1].strip().lower()
+            if value:
+                return value
+
+    # Env var absent/empty: the node's runtime logs are the next best source.
+    logs = get_container_logs()
+    matches = re.findall(r"TradeStrategy\[(\w+)\] started for", logs)
+    if matches:
+        return matches[-1].lower()
+
+    # Node default when TRADE_STRATEGY is unset/empty.
+    return "smart"
 
 
 # What each strategy is expected to log. Every entry is a function of trade_id.
 STRATEGY_EXPECTATIONS = {
     "classic": {
-        "started": lambda t: f"TradeStrategy started for {t}",
+        "started": lambda t: f"TradeStrategy[classic] started for {t}",
         "open_logs": lambda t: [f"Entry order accepted, awaiting fill (trade={t})"],
         "cancel_logs": lambda t: [
             f"Cancelling entry order for {t}",
@@ -362,7 +381,6 @@ STRATEGY_EXPECTATIONS = {
         "started": lambda t: f"TradeStrategy[smart] started for {t}",
         "open_logs": lambda t: [f"{t}: waiting for a candle closing in"],
         "cancel_logs": lambda t: [f"Cancelling {t} before entry"],
-        # No candle has qualified, so no entry order may ever have been sent.
         "forbidden_logs": lambda t: [
             f"Market entry submitted for {t}",
             f"Entry order submitted for {t}",
@@ -461,6 +479,19 @@ def test_open_then_cancel_trade_lifecycle_virtual(record_property):
         ],
         baseline=open_baseline,
     )
+
+    # Cross-check detected vs. actual — detects env/strategy drift with a
+    # useful message instead of "expected log line not found".
+    runtime_match = re.search(rf"strategy=(\w+) for {re.escape(trade_id)}", logs)
+    if runtime_match:
+        runtime_strategy = runtime_match.group(1).lower()
+        assert runtime_strategy == strategy, (
+            f"detect_strategy() returned {strategy!r} but the node actually ran "
+            f"strategy={runtime_strategy!r} for {trade_id}. "
+            f"Set EXPECT_TRADE_STRATEGY={runtime_strategy} or fix the image's "
+            f"TRADE_STRATEGY env / detect_strategy()'s fallback."
+        )
+
     assert expect["started"](trade_id) in logs, (
         f"TradeStrategy[{strategy}] never started for {trade_id} (expected log "
         f"{expect['started'](trade_id)!r}; is the image really built with STRATEGY={strategy}?); "
