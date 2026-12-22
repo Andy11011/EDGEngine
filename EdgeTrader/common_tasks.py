@@ -6,9 +6,6 @@ Includes:
 - Cancel‑requests loop: polls the cancel_requests table and triggers in‑memory
   strategy cancellation (rows come from edge-api and from scanner_signals.py;
   an optional `reason` / `details` is passed on to the strategy).
-- SL‑update loop: polls the sl_update_requests table (rows come from edge-api's
-  POST /update_sl) and asks the strategy to move its stop-loss; the strategy
-  reports the final outcome back into the same row.
 
 These loops run alongside the TradingNode's run_async() and are intended to be
 started as asyncio tasks in the main async entry point.
@@ -194,63 +191,5 @@ async def cancel_requests_loop(
             # a stuck request from being retried indefinitely. If the strategy truly
             # disappeared, the trade is already closed or the node restarted.
             await db.mark_cancel_request_processed(req["id"])
-
-        await asyncio.sleep(poll_seconds)
-
-
-async def sl_update_requests_loop(
-    db: TradeEventsDB,
-    target: str,
-    active_strategies: Dict[str, Any],
-    poll_seconds: float = 1.0,
-) -> None:
-    """
-    Poll sl_update_requests for pending manual stop-loss moves for this target.
-
-    For each pending row: find the strategy by trade_id and call
-    strategy.request_sl_update(new_sl, request_id=...). That call validates the move
-    against live data (the node knows the current price, edge-api does not):
-      - refused  -> the row is closed as 'rejected' with the reason;
-      - accepted -> the row becomes 'processing'; the strategy later closes it as
-                    'applied' (new SL live on the venue) or 'failed'.
-    A trade that is not in memory (already closed, or the node restarted) is 'rejected'.
-    Polls every second by default because a caller of the API waits for the answer.
-
-    Args:
-        db: TradeEventsDB instance (fetch_pending_sl_update_requests / mark_sl_update_request).
-        target: 'virtual' or 'real' – only requests for this target are polled.
-        active_strategies: In‑memory dict mapping trade_id -> TradeStrategy instance.
-        poll_seconds: How often to poll the database.
-    """
-    while True:
-        try:
-            pending = await db.fetch_pending_sl_update_requests(target)
-        except Exception as e:
-            print(f"⚠️ Failed to poll sl_update_requests: {e}", file=sys.stderr)
-            pending = []
-
-        for req in pending:
-            request_id = req["id"]
-            trade_id = req["trade_id"]
-            strategy = active_strategies.get(trade_id)
-            try:
-                if strategy is None:
-                    ok, message = False, "trade is not managed by this node (already closed, or the node restarted)"
-                else:
-                    ok, message = strategy.request_sl_update(
-                        req["new_sl"], request_id=request_id, source=req.get("source") or "api"
-                    )
-                await db.mark_sl_update_request(request_id, "processing" if ok else "rejected", message)
-                print(
-                    f"🔧 SL update #{request_id} for {trade_id}: "
-                    f"{'accepted' if ok else 'rejected'} ({message})",
-                    file=sys.stderr,
-                )
-            except Exception as e:
-                print(f"❌ SL update #{request_id} for {trade_id} failed: {type(e).__name__}: {e}", file=sys.stderr)
-                try:
-                    await db.mark_sl_update_request(request_id, "failed", f"{type(e).__name__}: {e}")
-                except Exception as e2:
-                    print(f"❌ Could not record the failure of SL update #{request_id}: {e2}", file=sys.stderr)
 
         await asyncio.sleep(poll_seconds)

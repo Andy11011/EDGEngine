@@ -60,7 +60,7 @@ from nautilus_trader.trading.config import ImportableControllerConfig
 # New split modules
 import auth
 import sqs
-from common_tasks import heartbeat_loop, cancel_requests_loop, sl_update_requests_loop
+from common_tasks import heartbeat_loop, cancel_requests_loop
 from scanner_signals import ENV_QUEUE_URL as SCANNER_QUEUE_ENV, listen_scanner_signals
 
 from position_sizing import PositionSizingError, calculate_position_size
@@ -431,7 +431,6 @@ def main() -> None:
                     get_sqs_status=sqs.get_sqs_status,
                 ),
                 cancel_requests_loop(db, TARGET, active_strategies),
-                sl_update_requests_loop(db, TARGET, active_strategies),
                 *extra_tasks,
             )
         except asyncio.CancelledError:

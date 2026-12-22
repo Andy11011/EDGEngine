@@ -2,7 +2,19 @@
 
 ## Top Priority
 
-- [ ] Bug: Two opened trades for the same ticker
+
+- [ ] Monthly Performance API
+- [ ] Maybe new Stratagy Smart2 with special candle setup?
+    - [ ] Hammer
+    - [ ] Bullish Engulfing
+    - [ ] Morning Star
+    - [ ] Bullish Harami
+    - [ ] Doji
+    - [ ] Inverted Hummer
+- [ ] Node can reboot ocasionally - restore after reboot
+- [X] ~~*Remove Update SL API*~~ [2026-12-22]
+- [X] ~~*Return back locking at 6 candles*~~ [2026-12-22]
+- [X] ~~*Ability to choose stratagy - smart or classic*~~ [2026-12-16]
 - [X] ~~*Update SL button*~~ [2026-12-15]
 - [X] ~~*Change to 15 losses*~~ [2026-12-12]
 - [X] ~~*Show only filled trades option*~~ [2026-12-12]

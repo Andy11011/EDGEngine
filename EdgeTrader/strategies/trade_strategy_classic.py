@@ -33,6 +33,7 @@ from nautilus_trader.model.events import (
 from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
+from lock_rule import LOCK_AFTER_BARS, bars_after_fill, in_profit
 from r_multiple import new_r_level, r_multiple
 
 # We'll import the DB lazily inside the strategy to avoid circular imports
@@ -44,7 +45,8 @@ PROTECTION_CANCEL_TIMEOUT_S = 15.0
 
 # Reasons written to trade_events (cancel_reason / close_reason).
 REASON_TARGET_BEFORE_FILL = "target_before_fill"   # target reached while the entry was still pending
-REASON_SL_UPDATE_FAILED = "sl_update_failed_exit"  # the replacement SL of a manual SL update was refused -> exit at market
+REASON_LOCK_EXIT = "lock_not_in_profit_exit"    # N candles after the fill and not beyond EP
+REASON_LOCK_FAILED = "lock_sl_failed_exit"       # the SL at EP was refused (or the old one vanished late)
 STRATEGY_NAME = "classic"
 
 REASON_PRICE_BEYOND_SL = "price_beyond_sl"         # entry skipped: price already at/through the stop-loss
@@ -58,8 +60,6 @@ def _env_bool(name: str, default: bool) -> bool:
 
 # Defaults for the cancel-on-target feature (override per process via env, or per trade via TradeStrategyConfig).
 DEFAULT_CANCEL_ON_TARGET = _env_bool("EDGE_CANCEL_ON_TARGET", True)
-# Manual SL update: the newest price seen must be at most this old (seconds), otherwise the update is refused.
-SL_UPDATE_MAX_PRICE_AGE_S = float(os.getenv("EDGE_SL_UPDATE_MAX_PRICE_AGE_SECONDS", "120"))
 
 # "Trade reached 2R / 3R / ..." Telegram alert (see r_multiple.py). 1R = |fill - initial SL|.
 R_ALERTS = _env_bool("EDGE_R_ALERTS", True)                                              # master switch
@@ -282,7 +282,7 @@ class TradeStrategy(Strategy):
         self._sl_client_order_id = f"edge-{config.trade_id}-sl"
         self._tp_client_order_id = f"edge-{config.trade_id}-tp"
         self._close_client_order_id = f"edge-{config.trade_id}-close"
-        # Replacement stop-losses placed by manual SL updates (edge-<trade_id>-sl1, -sl2, ...).
+        # Replacement stop-losses placed by lock-at-EP stop moves (edge-<trade_id>-sl1, -sl2, ...).
         # The original SL cannot be amended on Binance spot, so it is cancelled and re-placed.
         self._sl_coids: set[str] = {self._sl_client_order_id}   # every SL order id this trade has used
         self._live_sl_coid = self._sl_client_order_id           # the SL that is (or will be) resting
@@ -326,17 +326,15 @@ class TradeStrategy(Strategy):
 
         self._entry_fill_px: Optional[float] = None
 
-        # Manual stop-loss update state
+        # Lock-at-EP state
+        self._entry_fill_ns: Optional[int] = None
+        self._lock_done = False
         self._current_sl: Optional[float] = config.sl_price      # the SL actually resting (config.sl_price stays the initial one)
         self._sl_move_in_flight = False          # old SL cancel sent / new SL not yet accepted
         self._sl_move_old_coid: Optional[str] = None
         self._sl_move_new_coid: Optional[str] = None
         self._sl_move_target: Optional[float] = None
-        self._sl_move_request_id: Optional[int] = None
-        self._last_px: Optional[float] = None    # latest price an exit would trade at (see _exit_price)
-        self._last_px_ns: int = 0
-
-        # R-multiple alert state: highest R level already announced (1 = nothing yet)
+        self._stray_sl_coid: Optional[str] = None
         self._last_r_notified: int = 1
 
     async def _get_db(self):
@@ -510,7 +508,7 @@ class TradeStrategy(Strategy):
         listener. Calling both would double-stop an already-STOPPED strategy
         and raise InvalidStateTrigger('STOPPED -> STOP')."""
         if self._sl_move_in_flight:
-            self._finish_sl_move("failed", "the trade ended before the stop-loss move completed")
+            self._finish_sl_move()
         # Fire‑and‑forget the DB insert (we don't wait for it)
         self._log_terminal_event()
 
@@ -556,7 +554,7 @@ class TradeStrategy(Strategy):
             self.subscribe_quote_ticks(self.config.instrument_id)
         elif self._needs_ticks():
             # Real node: ticks are needed to spot (a) "target reached before fill" quickly (bars alone could be
-            # up to one bar late), (b) the R-multiple alert and (c) the live price for manual SL updates.
+            # up to one bar late), (b) the R-multiple alert and (c) the live price for lock-at-EP stop moves.
             # Kept after the fill while the position is open (see _unwatch_ticks).
             self.subscribe_trade_ticks(self.config.instrument_id)
 
@@ -773,15 +771,16 @@ class TradeStrategy(Strategy):
             self._apply_exit_request()      # a cancel may have arrived while the entry was being accepted
 
         elif coid == self._sl_move_new_coid and self._sl_move_in_flight:
-            old_sl, new_sl, request_id = self._current_sl, self._sl_move_target, self._sl_move_request_id
+            old_sl, new_sl = self._current_sl, self._sl_move_target
             self._live_sl_coid = coid
             self._current_sl = new_sl
             self._emit(
                 "SLMoved",
-                metadata={**self._order_meta(event, "sl"), "old_sl": old_sl, "new_sl": new_sl, "request_id": request_id},
+                metadata={**self._order_meta(event, "sl"), "old_sl": old_sl, "new_sl": new_sl, "source": "lock_at_ep"},
             )
-            self.log.info(f"🔧 SL moved {old_sl} -> {new_sl} for {self.config.trade_id}")
-            self._finish_sl_move("applied", f"stop-loss moved {old_sl} -> {new_sl}", applied_sl=new_sl)
+            self.log.info(f"🔒 SL locked {old_sl} -> {new_sl} for {self.config.trade_id}")
+            self._telegram(f"🔒 {LOCK_AFTER_BARS} candles after fill: stop-loss locked at EP {new_sl} (was {old_sl}).")
+            self._finish_sl_move()
             self._resume_pending_exit()
 
         elif coid in self._pending_protection_ids:
@@ -809,6 +808,7 @@ class TradeStrategy(Strategy):
         if self._is_entry_order(event) and self.sm.state == TradeState.AWAITING_FILL:
             self.sm.entry_filled()
             self._entry_fill_px = float(event.last_px)
+            self._entry_fill_ns = int(event.ts_event)
             self._unwatch_ticks()
             # Record the Filled event → SM is moving into PROTECTING
             self._emit(
@@ -921,6 +921,9 @@ class TradeStrategy(Strategy):
 
         if coid == self._sl_move_old_coid and self._sl_move_in_flight:
             self._sl_move_old_canceled()
+        elif coid == self._stray_sl_coid and self.sm.is_open() and self._close_reason is None:
+            self._telegram("🚨 The old stop-loss was cancelled late. Exiting at market.")
+            self.request_close(reason=REASON_LOCK_FAILED)
 
         if coid in self._awaiting_protection_cancel:
             self._protection_cancel_done(coid)
@@ -937,9 +940,11 @@ class TradeStrategy(Strategy):
             # the current SL; the update is not retried.
             self._emit(
                 "OrderRejected",
-                metadata={**self._order_meta(event, "sl"), "reason": f"SL update cancel rejected: {event.reason}"},
+                metadata={**self._order_meta(event, "sl"), "reason": f"SL lock cancel rejected: {event.reason}"},
             )
-            self._finish_sl_move("failed", f"the venue refused to cancel the old stop-loss ({event.reason}); it was kept")
+            self._finish_sl_move()
+            self._lock_done = False
+            self._telegram("⚠️ Lock at EP failed: the venue refused to cancel the old stop-loss. Retrying on the next candle.")
             self._resume_pending_exit()
         if coid in self._awaiting_protection_cancel:
             self._emit(
@@ -1225,7 +1230,7 @@ class TradeStrategy(Strategy):
         return coid in self._sl_coids or coid == self._tp_client_order_id
 
     def _is_sl_move_order(self, event) -> bool:
-        """The replacement SL of a manual SL update (not the original SL)."""
+        """The replacement SL of the lock at EP (not the original SL)."""
         return self._sl_move_in_flight and str(event.client_order_id) == self._sl_move_new_coid
 
     def _is_close_order(self, event) -> bool:
@@ -1247,7 +1252,7 @@ class TradeStrategy(Strategy):
 
     def _unwatch_ticks(self) -> None:
         """Real target only: stop the tick feed that was started for the target watch.
-        Kept running after the entry fill: the R-multiple alert and manual SL updates need the price."""
+        Kept running after the entry fill: the R-multiple alert and lock-at-EP stop moves need the price."""
         keep_after_fill = self.config.sl_price is not None and self._entry_fill_px is not None
         if (
             self.config.target != "virtual"
@@ -1289,7 +1294,6 @@ class TradeStrategy(Strategy):
 
     def on_trade_tick(self, tick: TradeTick) -> None:
         px = float(tick.price)
-        self._last_px, self._last_px_ns = px, self.clock.timestamp_ns()
         self._maybe_cancel_on_target(px, px, "trade_tick")
         self._check_r_multiple(px)
 
@@ -1303,7 +1307,6 @@ class TradeStrategy(Strategy):
             px = float(tick.bid_price)
         else:
             px = float(tick.ask_price)
-        self._last_px, self._last_px_ns = px, self.clock.timestamp_ns()
         self._maybe_cancel_on_target(px, px, "quote_tick")
         self._check_r_multiple(px)   # bid for a long / ask for a short = the price you could exit at
 
@@ -1344,164 +1347,110 @@ class TradeStrategy(Strategy):
             },
         )
 
-    # ---------- Manual stop-loss update (edge-api  POST /update_sl) ----------
+    # ---------- Lock the stop at EP after N candles (see lock_rule.py) ----------
     #
-    # There is no automatic break-even any more: the stop-loss only moves when somebody asks.
-    # The request travels edge-api -> sl_update_requests table -> common_tasks.sl_update_requests_loop
-    # -> request_sl_update() below. Rules (written for a long; a short mirrors them):
-    #   * initial SL <= new SL < current price. "Initial SL" is config.sl_price, the stop the size was
-    #     calculated from; it never changes, so the size and the R-multiple alerts keep working as before.
-    #   * the new SL is not the one that is already resting.
-    #   * the position is open with its SL live, no exit is requested/in progress, and no other
-    #     SL move is in progress.
-    # Binance spot cannot amend a stop order: the resting SL is cancelled and the replacement
-    # (client order id edge-<trade_id>-sl<N>) is placed once the cancel is confirmed. If the
-    # replacement is refused the position would have NO stop, so it is exited at market.
+    # Checked once, at the close of the Nth candle after the fill candle. Binance spot cannot
+    # amend a stop order: the resting SL is cancelled and the replacement (client order id
+    # edge-<trade_id>-sl<N>) is placed once the cancel is confirmed. If the replacement is
+    # refused the position would have NO stop, so it is exited at market.
 
     def _is_long(self) -> bool:
         return self.config.side.upper() == "BUY"
 
-    def _exit_price(self) -> Optional[float]:
-        """Freshest price known (bid for a long / ask for a short from quotes, or the last trade),
-        or None if there is none or it is older than SL_UPDATE_MAX_PRICE_AGE_S."""
-        if self._last_px is None:
-            return None
-        age_s = (self.clock.timestamp_ns() - self._last_px_ns) / 1e9
-        return self._last_px if age_s <= SL_UPDATE_MAX_PRICE_AGE_S else None
+    def _telegram(self, text: str) -> None:
+        """Fire-and-forget Telegram message; a failure never affects the trade."""
+        async def send() -> None:
+            if os.getenv("TELEGRAM_ENABLED", "1").strip().lower() in ("0", "false", "no", "off"):
+                return
+            try:
+                from Telegrammer import Telegrammer
+                symbol = str(self.config.instrument_id).rsplit(".", 1)[0]
+                await Telegrammer().send_message_async(
+                    f"[{self.config.target.upper()}] <b>{symbol}</b> {text}\n<code>{self.config.trade_id}</code>"
+                )
+            except Exception as e:
+                self.log.error(f"❌ Telegram lock message failed: {type(e).__name__}: {e}")
 
-    def request_sl_update(
-        self,
-        new_sl: float,
-        request_id: Optional[int] = None,
-        source: str = "api",
-    ) -> tuple[bool, str]:
-        """Validate a stop-loss move and, if allowed, start it.
+        task = asyncio.create_task(send())
+        self._db_tasks.add(task)
+        task.add_done_callback(self._db_tasks.discard)
 
-        Returns (accepted, message). accepted=False means nothing was changed (message says why).
-        accepted=True means the swap has started; the final outcome (applied / failed) is reported
-        later to sl_update_requests[request_id] and written as an SLMoved event.
-        """
-        def reject(msg: str) -> tuple[bool, str]:
-            self.log.warning(f"SL update rejected for {self.config.trade_id}: {msg}")
-            return False, msg
-
-        if self.sm.needs_protection():
-            return reject("stop-loss orders are not live yet (entry just filled); retry in a few seconds")
-        if not self.sm.is_open():
-            return reject(f"position is not open (state: {self.sm.state.name})")
-        initial_sl = self.config.sl_price
-        if initial_sl is None:
-            return reject("this trade has no stop-loss")
+    def _check_lock(self, bar: Bar) -> None:
+        if LOCK_AFTER_BARS <= 0 or self._lock_done or self._entry_fill_ns is None:
+            return
+        # Not ready (SL/TP still being placed, swap running): try again on the next candle.
+        if not self.sm.is_open() or self._sl_move_in_flight:
+            return
         if self._close_reason is not None or self._exit_request is not None:
-            return reject("an exit is already requested or in progress")
-        if self._sl_move_in_flight:
-            return reject("a previous stop-loss update is still in progress")
-
-        try:
-            new_sl = float(new_sl)
-        except (TypeError, ValueError):
-            return reject(f"new_sl is not a number: {new_sl!r}")
-        if not math.isfinite(new_sl) or new_sl <= 0:
-            return reject(f"new_sl must be a positive number, got {new_sl}")
+            return
+        tf_ns = int(self.config.bar_type.spec.timedelta.total_seconds() * 1_000_000_000)
+        if bars_after_fill(int(bar.ts_event), self._entry_fill_ns, tf_ns) < LOCK_AFTER_BARS:
+            return
 
         instrument = self.cache.instrument(self.config.instrument_id)
         if instrument is None:
-            return reject("instrument not found in cache")
-        new_sl = float(instrument.make_price(new_sl))                 # what the venue will actually get
-        floor = float(instrument.make_price(initial_sl))
-        long = self._is_long()
+            return
+        ep = float(instrument.make_price(self.config.entry_price or self._entry_fill_px))
+        price = float(bar.close)
+        side_word = "above" if self._is_long() else "below"
 
-        if (new_sl < floor) if long else (new_sl > floor):
-            return reject(
-                f"new SL {new_sl} is {'below' if long else 'above'} the initial SL {floor} "
-                f"the position was sized from"
-            )
-        if self._current_sl is not None and new_sl == float(instrument.make_price(self._current_sl)):
-            return reject(f"the stop-loss is already at {new_sl}")
-
-        price = self._exit_price()
-        if price is None:
-            return reject("no fresh market price yet; retry in a few seconds")
-        if (new_sl >= price) if long else (new_sl <= price):
-            return reject(
-                f"new SL {new_sl} must be {'below' if long else 'above'} the current price {price}"
-            )
+        if not in_profit(self._is_long(), price, ep):
+            self._lock_done = True
+            self._telegram(f"⏱️ {LOCK_AFTER_BARS} candles after fill: close {price} is not {side_word} "
+                           f"EP {ep}. Exiting at market.")
+            self.request_close(reason=REASON_LOCK_EXIT)
+            return
 
         old = self.cache.order(ClientOrderId(self._live_sl_coid))
         if old is None or not old.is_open:
-            return reject("the resting stop-loss order is not open (it may be filling right now)")
+            if self.config.sl_price is None:
+                self._lock_done = True
+                self._telegram("⚠️ Lock at EP skipped: this trade has no stop-loss.")
+            return    # otherwise the SL is probably filling right now
 
-        # ---- accepted: swap the order ----
-        previous_sl = self._current_sl
+        self._lock_done = True
         self._sl_seq += 1
         new_coid = f"edge-{self.config.trade_id}-sl{self._sl_seq}"
         self._sl_coids.add(new_coid)
         self._sl_move_in_flight = True
         self._sl_move_old_coid = self._live_sl_coid
         self._sl_move_new_coid = new_coid
-        self._sl_move_target = new_sl
-        self._sl_move_request_id = request_id
+        self._sl_move_target = ep
 
-        self._emit(
-            "SLMoveRequested",
-            metadata={
-                "request_id": request_id, "source": source,
-                "old_sl": previous_sl, "new_sl": new_sl, "initial_sl": initial_sl, "price": price,
-            },
-        )
+        meta = {"source": "lock_at_ep", "old_sl": self._current_sl, "new_sl": ep, "price": price}
+        self._emit("SLMoveRequested", metadata=meta)
         self.cancel_order(old)
-        self._emit(
-            "SLMoveCancelSent",
-            metadata={
-                "order_role": "sl", "client_order_id": self._sl_move_old_coid,
-                "old_sl": previous_sl, "new_sl": new_sl, "request_id": request_id,
-            },
-        )
-        self.log.info(f"🔧 Moving SL {previous_sl} -> {new_sl} for {self.config.trade_id} ({source})")
+        self._emit("SLMoveCancelSent",
+                   metadata={**meta, "order_role": "sl", "client_order_id": self._sl_move_old_coid})
+        self.log.info(f"🔒 Locking SL at EP {ep} for {self.config.trade_id}")
         asyncio.get_running_loop().call_later(PROTECTION_CANCEL_TIMEOUT_S, self._on_sl_move_cancel_timeout)
-        return True, f"stop-loss move {previous_sl} -> {new_sl} started"
 
-    def _finish_sl_move(self, status: str, message: str, applied_sl: Optional[float] = None) -> None:
-        """End the current SL move and report the outcome to sl_update_requests (fire-and-forget)."""
-        request_id = self._sl_move_request_id
+    def _finish_sl_move(self) -> None:
         self._sl_move_in_flight = False
         self._sl_move_old_coid = None
         self._sl_move_target = None
-        self._sl_move_request_id = None
-        if request_id is None:
-            return
-        task = asyncio.create_task(self._report_sl_move(request_id, status, message, applied_sl))
-        self._db_tasks.add(task)
-        task.add_done_callback(self._db_tasks.discard)
-
-    async def _report_sl_move(self, request_id: int, status: str, message: str, applied_sl: Optional[float]) -> None:
-        try:
-            db = await self._get_db()
-            await db.mark_sl_update_request(request_id, status, message, applied_sl)
-        except Exception as e:
-            self.log.error(f"❌ Could not report SL update #{request_id} ({status}): {e}")
 
     def _on_sl_move_cancel_timeout(self) -> None:
         if self._sl_move_in_flight and self._sl_move_old_coid is not None:
-            self.log.warning(
-                f"SL move: cancel not confirmed after {PROTECTION_CANCEL_TIMEOUT_S:.0f}s for "
-                f"{self.config.trade_id}; keeping the current SL"
-            )
-            self._finish_sl_move("failed", "the venue did not confirm the cancel of the old stop-loss; it was kept")
+            self.log.warning(f"Lock: cancel not confirmed for {self.config.trade_id}; keeping the current SL")
+            self._stray_sl_coid = self._sl_move_old_coid    # a late confirmation must not leave us unprotected
+            self._finish_sl_move()
+            self._lock_done = False
+            self._telegram("⚠️ Lock at EP failed: cancel of the old stop-loss was not confirmed. "
+                           "Retrying on the next candle.")
             self._resume_pending_exit()
 
     def _sl_move_old_canceled(self) -> None:
         """Old SL is gone -> place the replacement (unless the trade ended / an exit is pending)."""
         self._sl_move_old_coid = None
         if not self.sm.is_open() or self._close_reason is not None:
-            self._finish_sl_move("failed", "the position is being closed; the stop-loss was not moved")
+            self._finish_sl_move()
             self._resume_pending_exit()
             return
         instrument = self.cache.instrument(self.config.instrument_id)
-        exit_side = OrderSide.SELL if self._is_long() else OrderSide.BUY
         sl_order = self.order_factory.stop_market(
             instrument_id=self.config.instrument_id,
-            order_side=exit_side,
+            order_side=OrderSide.SELL if self._is_long() else OrderSide.BUY,
             quantity=instrument.make_qty(self.config.size),
             trigger_price=instrument.make_price(self._sl_move_target),
             reduce_only=True,
@@ -1512,12 +1461,13 @@ class TradeStrategy(Strategy):
     def _sl_move_failed(self, reason: str) -> None:
         """The replacement SL was rejected/denied. The old SL is already cancelled, so the
         position has NO stop: leave it via a market exit rather than staying unprotected."""
-        self.log.error(f"❌ New SL failed for {self.config.trade_id}: {reason}; exiting at market")
-        self._finish_sl_move("failed", f"the venue refused the new stop-loss ({reason}); position exited at market")
+        self.log.error(f"❌ Lock SL failed for {self.config.trade_id}: {reason}; exiting at market")
+        self._finish_sl_move()
+        self._telegram("🚨 Lock at EP: the new stop-loss was refused. Exiting at market.")
         if self._close_reason is not None:
             self._resume_pending_exit()
         else:
-            self.request_close(reason=REASON_SL_UPDATE_FAILED)
+            self.request_close(reason=REASON_LOCK_FAILED)
 
     def _resume_pending_exit(self) -> None:
         """An exit was requested while the SL swap was running: carry it out now."""
@@ -1529,6 +1479,7 @@ class TradeStrategy(Strategy):
     # ---------- Bar handler ----------
     def on_bar(self, bar: Bar) -> None:
         """Bar close: feeds the target-before-fill fallback."""
+        self._check_lock(bar)      # no-op until the position is open
         # Feature 1 (fallback to the tick watch). Only bars that opened after this trade
         # started are trusted, otherwise a high printed before the order existed would count.
         if self.sm.state in (TradeState.PLACING_ENTRY, TradeState.AWAITING_FILL):

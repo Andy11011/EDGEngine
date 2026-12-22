@@ -3,7 +3,7 @@ strategy_registry.py — picks the per-trade strategy class at runtime.
 
 Both trade_strategy_classic.py and trade_strategy_smart.py stay as they are (same
 TradeStrategy / TradeStrategyConfig names, same SM events, same request_cancel /
-request_sl_update contract). They are imported under their own module names, so the
+lock-at-EP contract). They are imported under their own module names, so the
 old "copy one of them to trade_strategy.py at image build time" step is not needed.
 
 Which strategy a trade gets (first match wins):
