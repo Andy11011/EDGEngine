@@ -302,3 +302,65 @@ def compute_portfolio_stats(
         last_close=last,
         current_loss_streak=current_loss_streak,
     )
+
+
+# ---------------------------------------------------------------------------
+# Month-by-month breakdown
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class MonthStats:
+    month: int                      # 1..12
+    trades_count: int
+    wins: int
+    losses: int                     # pnl < 0 (breakeven is neither)
+    rr: Optional[float]             # avg win / |avg loss|; 0.0 = no wins; None = wins but no losses
+    win_rate_pct: float             # 0.0 for a month without trades
+    pnl: float                      # USDT, before fees
+    pnl_total: float                # USDT, running total since 1 January
+    roi_pct: Optional[float]        # pnl / equity at the start of the month * 100
+    cumulative_roi_pct: float       # (equity at month end / start_equity - 1) * 100
+    fees_usdt: float
+    start_equity: float             # equity at the start of the month
+    end_equity: float
+
+
+def compute_monthly_stats(
+    trades: Sequence[ClosedTrade],  # closed trades of ONE calendar year
+    start_equity: float,            # equity on 1 January
+    last_month: int = 12,
+) -> List[MonthStats]:
+    """One row per month from January to last_month, including months without trades.
+    A trade belongs to the month (UTC) it closed in."""
+    if not (start_equity > 0) or math.isinf(start_equity):
+        raise ValueError(f"start_equity must be a positive number, got {start_equity}")
+
+    rows: List[MonthStats] = []
+    equity = start_equity
+    for month in range(1, last_month + 1):
+        in_month = [t for t in trades if t.finished_at.month == month]
+        wins = [t.pnl for t in in_month if t.pnl > 0]
+        losses = [t.pnl for t in in_month if t.pnl < 0]
+        pnl = sum(t.pnl for t in in_month)
+        month_start, equity = equity, equity + pnl
+
+        if losses:
+            rr = _mean(wins) / abs(_mean(losses)) if wins else 0.0
+        else:
+            rr = None if wins else 0.0
+
+        rows.append(MonthStats(
+            month=month,
+            trades_count=len(in_month),
+            wins=len(wins),
+            losses=len(losses),
+            rr=rr,
+            win_rate_pct=len(wins) / len(in_month) * 100.0 if in_month else 0.0,
+            pnl=pnl,
+            pnl_total=equity - start_equity,
+            roi_pct=pnl / month_start * 100.0 if month_start > 0 else None,
+            cumulative_roi_pct=(equity / start_equity - 1.0) * 100.0,
+            fees_usdt=sum(t.fees for t in in_month),
+            start_equity=month_start,
+            end_equity=equity,
+        ))
+    return rows
