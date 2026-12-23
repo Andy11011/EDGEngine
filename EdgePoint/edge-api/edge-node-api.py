@@ -36,6 +36,7 @@ Everything it serves comes from Postgres:
                          one portfolio (target=all); pass ?target=virtual or
                          ?target=real to restrict. /stats returns all of them
                          at once.
+  - /month_stats       — monthly RR, win rate, PnL and ROI (?month=all|current|jan..dec).
   - /tickers           — GET: pairs edge-scanner watches (latest row of
                          scanner_results_l1); POST: replace that list (TravisScanner).
   - /help              — lists every route this service exposes, with the name, type,
@@ -62,7 +63,9 @@ from fastapi.routing import APIRoute
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictFloat, StrictInt, field_validator
 
-from portfolio_metrics import ClosedTrade, PortfolioStats, compute_portfolio_stats
+from portfolio_metrics import (
+    ClosedTrade, PortfolioStats, compute_monthly_stats, compute_portfolio_stats,
+)
 from trade_metrics import compute_trade_metrics
 from trades_db_async import TradeEventsDB
 
@@ -646,6 +649,7 @@ class _StatsContext:
     stats: PortfolioStats
     start_equity_source: str
     excluded_trades: int
+    closed: List[ClosedTrade]
 
 
 _stats_cache: Dict[Tuple[str, int, Optional[float]], Tuple[float, _StatsContext]] = {}
@@ -771,7 +775,7 @@ async def _load_year_stats(
     except ValueError as e:
         raise HTTPException(status_code=503, detail=f"Cannot compute statistics: {e}")
 
-    ctx = _StatsContext(stats=stats, start_equity_source=source, excluded_trades=excluded)
+    ctx = _StatsContext(stats=stats, start_equity_source=source, excluded_trades=excluded, closed=closed)
     _stats_cache[key] = (time.monotonic(), ctx)
     return ctx
 
@@ -894,6 +898,90 @@ async def get_stats(
     return StatsResponse(
         target=target, year=y, start_equity_source=ctx.start_equity_source,
         excluded_trades=ctx.excluded_trades, stats=asdict(ctx.stats),
+    )
+
+
+# ---------------------------------------------------------------------------
+# /month_stats — the monthly table (RR, win rate, PnL, ROI).
+# ---------------------------------------------------------------------------
+_MONTH_NAMES = ("January", "February", "March", "April", "May", "June", "July",
+                "August", "September", "October", "November", "December")
+
+
+class MonthRow(BaseModel):
+    month: int = Field(..., description="Month number, 1-12 (UTC, by trade close time).")
+    month_name: str = Field(..., description="English month name.")
+    trades_count: int = Field(..., description="Trades closed in the month.")
+    wins: int = Field(..., description="Trades with PnL > 0.")
+    losses: int = Field(..., description="Trades with PnL < 0.")
+    rr: Optional[float] = Field(..., description="Average win / average loss; 0 = no wins; null = wins but no losses.")
+    rr_text: str = Field(..., description="rr formatted as '1.13:1', or 'n/a' when rr is null.")
+    win_rate_pct: float = Field(..., description="Winning trades, % of all trades in the month.")
+    pnl: float = Field(..., description="PnL of the month, USDT before fees.")
+    pnl_total: float = Field(..., description="Running PnL since 1 January, USDT before fees.")
+    roi_pct: Optional[float] = Field(..., description="Month PnL / equity at the start of the month, %.")
+    cumulative_roi_pct: float = Field(..., description="Compounded ROI since 1 January, %.")
+    fees_usdt: float = Field(..., description="Fees of the month, USDT (not deducted from pnl).")
+    start_equity: float = Field(..., description="Equity at the start of the month, USDT.")
+    end_equity: float = Field(..., description="Equity at the end of the month, USDT.")
+
+
+class MonthStatsResponse(BaseModel):
+    target: str = Field(..., description='Which trades were evaluated: "virtual", "real" or "all".')
+    year: int = Field(..., description="Calendar year (UTC).")
+    start_equity: float = Field(..., description="Equity on 1 January, USDT.")
+    start_equity_source: str = Field(..., description="Where start_equity came from (see /stats).")
+    excluded_trades: int = Field(..., description="Closed trades of the year left out because their PnL is unknown.")
+    months: List[MonthRow] = Field(..., description="One row per requested month, oldest first.")
+
+
+def _parse_month(raw: str, year: int, now: datetime) -> Optional[int]:
+    """None = all months, else 1..12. Accepts all, current, 1-12, jan, january ..."""
+    value = raw.strip().lower()
+    if value == "all":
+        return None
+    if value == "current":
+        if year != now.year:
+            raise HTTPException(status_code=422, detail="month=current only works for the current year")
+        return now.month
+    for number, name in enumerate(_MONTH_NAMES, start=1):
+        if value in (name.lower(), name[:3].lower(), str(number), f"{number:02d}"):
+            return number
+    raise HTTPException(status_code=422, detail=f"Unknown month {raw!r}; use all, current, jan..dec or 1..12")
+
+
+@app.get("/month_stats", response_model=MonthStatsResponse,
+         summary="Monthly RR, win rate, PnL and ROI: all months, the current month or one month")
+async def get_month_stats(
+    month: str = Query("all", description="all (January up to now) | current | jan..dec | january..december | 1..12"),
+    target: Literal["virtual", "real", "all"] = _TARGET_Q,
+    year: Optional[int] = _YEAR_Q,
+    start_equity: Optional[float] = _EQUITY_Q,
+):
+    now = datetime.now(timezone.utc)
+    y = year or now.year
+    wanted = _parse_month(month, y, now)
+    last_month = 12 if y < now.year else (now.month if y == now.year else 0)
+    if last_month == 0 or (wanted is not None and wanted > last_month):
+        raise HTTPException(status_code=422, detail="That period has not started yet")
+
+    ctx = await _load_year_stats(target, y, start_equity)
+    # Always computed from January, so the running totals of a single month are right.
+    rows = compute_monthly_stats(ctx.closed, ctx.stats.start_equity, last_month)
+    if wanted is not None:
+        rows = [rows[wanted - 1]]
+
+    return MonthStatsResponse(
+        target=target, year=y, start_equity=ctx.stats.start_equity,
+        start_equity_source=ctx.start_equity_source, excluded_trades=ctx.excluded_trades,
+        months=[
+            MonthRow(
+                month_name=_MONTH_NAMES[r.month - 1],
+                rr_text="n/a" if r.rr is None else f"{r.rr:.2f}:1",
+                **asdict(r),
+            )
+            for r in rows
+        ],
     )
 
 
