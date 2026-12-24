@@ -1723,3 +1723,17 @@ Traceback (most recent call last):
   File "/app/strategy_registry.py", line 26, in <module>
     import trade_strategy_candlesetup as _candlesetup
 ModuleNotFoundError: No module named 'trade_strategy_candlesetup'
+
+//--------------------//
+//--------------------//
+//--------------------//
+
+[Container] 2026/12/24 08:49:28.134387 Running command docker logs binance-virtual-mainnet-node || true
+Traceback (most recent call last):
+  File "/app/binance_virtual_mainnet_node.py", line 66, in <module>
+    from strategy_registry import resolve_strategy
+  File "/app/strategy_registry.py", line 26, in <module>
+    import trade_strategy_candlesetup as _candlesetup
+  File "/app/trade_strategy_candlesetup.py", line 23, in <module>
+    from candles import CandlePatterns
+ModuleNotFoundError: No module named 'candles'
