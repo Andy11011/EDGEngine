@@ -15,7 +15,7 @@ WHAT THIS TEST CHECKS, END TO END:
      (SNS topic / subscription filter routing is NOT covered here: the
      message goes directly to the queue.)
   3. The node starts a TradeStrategy for the trade and, for classic, accepts the
-     entry order (awaiting fill); for smart, it starts waiting for a candle.
+     entry order (awaiting fill); otherwise it starts waiting for a candle.
 
      IMPORTANT (changed from earlier revisions): the node stamps its OWN
      receive-time into the trade_id — it does NOT derive the id from the
@@ -45,19 +45,18 @@ WHAT THIS TEST CHECKS, END TO END:
      /active_trades.
   6. The app is still healthy afterwards.
 
-STRATEGY-AWARE (classic | smart):
-    The node image bakes in one trading strategy at build time (ENV TRADE_STRATEGY,
-    see the node Dockerfiles). This test reads it from the running container
-    (detect_strategy(); EXPECT_TRADE_STRATEGY overrides; when TRADE_STRATEGY is
-    unset/empty the node defaults to smart, matching detect_strategy's fallback)
-    and checks the log lines THAT strategy produces:
+STRATEGY-AWARE (classic | RangeClose | CandleSetup):
+    The open message carries a "strategy" field, which overrides the node's configured
+    default, so the test knows which strategy runs. By default it runs once with
+    RangeClose and once with CandleSetup. EXPECT_TRADE_STRATEGY picks one instead
+    (it is the only way to run classic).
     classic: the entry is a resting limit order -> "Entry order accepted, awaiting
              fill"; cancelling cancels that order ("Order canceled: edge-<id>-entry").
-    smart:   NO order exists until a qualifying 15-minute candle closes, so the trade
-             just waits ("waiting for a candle closing in ..."); cancelling is a pure
-             strategy action ("Cancelling <id> before entry", no venue call); and the
-             test asserts that NO entry order was submitted at any point.
-  To keep the smart run deterministic it never straddles a candle close: if fewer than
+    RangeClose, CandleSetup: NO order exists until a qualifying 15-minute candle closes,
+             so the trade just waits ("waiting for a candle closing in ..."); cancelling is
+             a pure strategy action ("Cancelling <id> before entry", no venue call); and
+             the test asserts that NO entry order was submitted at any point.
+  To keep those two deterministic the test never straddles a candle close: if fewer than
   QUIET_WINDOW_S seconds remain in the current 15-minute candle it first waits for the
   next one to start (wait_for_quiet_candle_window()).
 
@@ -326,44 +325,32 @@ def publish_event(body):
 # Strategy awareness
 # ---------------------------------------------------------------------------
 CANDLE_SECONDS = 15 * 60       # BINANCE_BAR_INTERVAL default "15-MINUTE"; klines open on :00 :15 :30 :45 UTC
-QUIET_WINDOW_S = 120           # smart: required time left in the current candle when the trade starts
+QUIET_WINDOW_S = 120           # setup strategies: required time left in the current candle when the trade starts
 
 
-def detect_strategy():
-    """Which strategy this node image is running: 'classic' or 'smart'.
+SETUP_STRATEGIES = ("RangeClose", "CandleSetup")   # wait for a candle; no order up front
 
-    Order:
-      1. EXPECT_TRADE_STRATEGY env override.
-      2. TRADE_STRATEGY baked into the image (ENV TRADE_STRATEGY=${STRATEGY} in
-         the node Dockerfiles).
-      3. The most recent `TradeStrategy[<name>] started` line already present
-         in the container's logs (authoritative if a prior trade has run).
-      4. 'smart' — the node's own default when TRADE_STRATEGY is unset/empty.
-         (This used to fall back to 'classic'; the node's actual default is
-         smart, which caused a detected/actual mismatch in CI.)
-    """
-    forced = os.environ.get("EXPECT_TRADE_STRATEGY", "").strip().lower()
-    if forced:
-        return forced
 
-    out = subprocess.run(
-        ["docker", "inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", CONTAINER_NAME],
-        capture_output=True, text=True, check=False,
-    )
-    for line in (out.stdout or "").splitlines():
-        if line.startswith("TRADE_STRATEGY="):
-            value = line.split("=", 1)[1].strip().lower()
-            if value:
-                return value
+def strategies_under_test():
+    """EXPECT_TRADE_STRATEGY if set (any case), else both candle-waiting strategies."""
+    forced = os.environ.get("EXPECT_TRADE_STRATEGY", "").strip()
+    if not forced:
+        return SETUP_STRATEGIES
+    names = {n.lower(): n for n in ("classic", *SETUP_STRATEGIES)}
+    return (names.get(forced.lower(), forced),)
 
-    # Env var absent/empty: the node's runtime logs are the next best source.
-    logs = get_container_logs()
-    matches = re.findall(r"TradeStrategy\[(\w+)\] started for", logs)
-    if matches:
-        return matches[-1].lower()
 
-    # Node default when TRADE_STRATEGY is unset/empty.
-    return "smart"
+def _waiting_expectations(name):
+    return {
+        "started": lambda t: f"TradeStrategy[{name}] started for {t}",
+        "open_logs": lambda t: [f"{t}: waiting for a candle closing in"],
+        "cancel_logs": lambda t: [f"Cancelling {t} before entry"],
+        "forbidden_logs": lambda t: [
+            f"Market entry submitted for {t}",
+            f"Entry order submitted for {t}",
+            f"Order canceled: edge-{t}-entry",
+        ],
+    }
 
 
 # What each strategy is expected to log. Every entry is a function of trade_id.
@@ -377,21 +364,12 @@ STRATEGY_EXPECTATIONS = {
         ],
         "forbidden_logs": lambda t: [],
     },
-    "smart": {
-        "started": lambda t: f"TradeStrategy[smart] started for {t}",
-        "open_logs": lambda t: [f"{t}: waiting for a candle closing in"],
-        "cancel_logs": lambda t: [f"Cancelling {t} before entry"],
-        "forbidden_logs": lambda t: [
-            f"Market entry submitted for {t}",
-            f"Entry order submitted for {t}",
-            f"Order canceled: edge-{t}-entry",
-        ],
-    },
+    **{name: _waiting_expectations(name) for name in SETUP_STRATEGIES},
 }
 
 
 def wait_for_quiet_candle_window(min_remaining_s=QUIET_WINDOW_S, settle_s=5):
-    """Smart only: make sure no 15-minute candle closes while the test runs.
+    """Setup strategies only: make sure no 15-minute candle closes while the test runs.
 
     A candle closing mid-test would be judged by the strategy (enter / cancel / wait)
     and could end the trade before the test cancels it. If fewer than `min_remaining_s`
@@ -401,22 +379,22 @@ def wait_for_quiet_candle_window(min_remaining_s=QUIET_WINDOW_S, settle_s=5):
     if remaining >= min_remaining_s:
         return 0.0
     pause = remaining + settle_s
-    print(f"\nsmart: only {remaining:.0f}s left in the current candle; waiting {pause:.0f}s for the next one")
+    print(f"\nonly {remaining:.0f}s left in the current candle; waiting {pause:.0f}s for the next one")
     time.sleep(pause)
     return pause
 
 
-def test_open_then_cancel_trade_lifecycle_virtual(record_property):
+@pytest.mark.parametrize("strategy", strategies_under_test())
+def test_open_then_cancel_trade_lifecycle_virtual(record_property, strategy):
     assert wait_for_healthy(), "Virtual node did not become healthy before starting the trade lifecycle test"
 
-    strategy = detect_strategy()
     assert strategy in STRATEGY_EXPECTATIONS, (
         f"Unknown trade strategy {strategy!r}; expected one of {sorted(STRATEGY_EXPECTATIONS)}"
     )
     expect = STRATEGY_EXPECTATIONS[strategy]
     record_property("trade_strategy", strategy)
     print(f"\nnode strategy under test: {strategy}")
-    if strategy == "smart":
+    if strategy in SETUP_STRATEGIES:
         wait_for_quiet_candle_window()
 
     # Baseline the log stream BEFORE publishing anything, so both the
@@ -435,6 +413,7 @@ def test_open_then_cancel_trade_lifecycle_virtual(record_property):
         "ep": TEST_EP,
         "sl": TEST_SL,
         "tp": TEST_TP,
+        "strategy": strategy,
     })
 
     # The node stamps its own receive-time into trade_id, so DISCOVER the
@@ -480,21 +459,17 @@ def test_open_then_cancel_trade_lifecycle_virtual(record_property):
         baseline=open_baseline,
     )
 
-    # Cross-check detected vs. actual — detects env/strategy drift with a
-    # useful message instead of "expected log line not found".
+    # Cross-check requested vs. actual, for a clearer message than "log line not found".
     runtime_match = re.search(rf"strategy=(\w+) for {re.escape(trade_id)}", logs)
     if runtime_match:
-        runtime_strategy = runtime_match.group(1).lower()
-        assert runtime_strategy == strategy, (
-            f"detect_strategy() returned {strategy!r} but the node actually ran "
-            f"strategy={runtime_strategy!r} for {trade_id}. "
-            f"Set EXPECT_TRADE_STRATEGY={runtime_strategy} or fix the image's "
-            f"TRADE_STRATEGY env / detect_strategy()'s fallback."
+        assert runtime_match.group(1) == strategy, (
+            f"asked for strategy {strategy!r} but the node ran {runtime_match.group(1)!r} "
+            f"for {trade_id}; is the node image up to date?"
         )
 
     assert expect["started"](trade_id) in logs, (
         f"TradeStrategy[{strategy}] never started for {trade_id} (expected log "
-        f"{expect['started'](trade_id)!r}; is the image really built with STRATEGY={strategy}?); "
+        f"{expect['started'](trade_id)!r}; is the node image up to date?); "
         f"logs:\n{logs[-3000:]}"
     )
     for line in expect["open_logs"](trade_id):
@@ -513,13 +488,14 @@ def test_open_then_cancel_trade_lifecycle_virtual(record_property):
     # trade_strategy.py's in-memory state machine (AWAITING_FILL,
     # IN_POSITION, etc.), which lives only inside the running node process.
     # So "AWAITING_FILL" is never a value this endpoint can return — the
-    # node reaching AWAITING_FILL (classic) / AWAITING_SETUP (smart) internally is
-    # instead confirmed above via the strategy's own log lines. For smart, the 'Opened'
+    # node reaching AWAITING_FILL (classic) / AWAITING_SETUP (the others) internally is
+    # instead confirmed above via the strategy's own log lines. For those, the 'Opened'
     # event is written when the wait starts, which is what makes the trade visible here.
     trade = wait_for_trade_state(trade_id, "Opened")
     assert trade is not None, f"{trade_id} never appeared as an active (Opened) trade in /active_trades"
     assert trade["instrument"] == TEST_TICKER
     assert trade["side"] == TEST_SIDE
+    assert trade["strategy"] == strategy
     # Size is computed by the node from trades_config (risk_ratio /
     # virtual_balance_usdt) and entry/stop via calculate_position_size().
     # Duplicate that math here (see expected_position_size() above) using
@@ -570,7 +546,7 @@ def test_open_then_cancel_trade_lifecycle_virtual(record_property):
         f"[{strategy}] Cancelled event was never written for {trade_id}; logs:\n{logs[-3000:]}"
     )
 
-    # Strategy-specific negatives over the WHOLE trade (open + cancel). For smart: no entry
+    # Strategy-specific negatives over the WHOLE trade (open + cancel). For the setup strategies: no entry
     # order was ever submitted or cancelled, because no candle qualified.
     whole_trade_logs = _scoped(get_container_logs(), open_baseline)
     for line in expect["forbidden_logs"](trade_id):
