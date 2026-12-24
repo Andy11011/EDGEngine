@@ -210,27 +210,29 @@ def wait_for_trade_gone(trade_id, timeout=30, interval=2):
 
 
 def get_container_logs():
+    """(stdout, stderr) of the node container. Kept apart on purpose: Nautilus logs to
+    stdout and the node's print() lines go to stderr, so the two joined into one string
+    do not grow only at the end and cannot be cut at an earlier length."""
     result = subprocess.run(
         ["docker", "logs", CONTAINER_NAME],
         capture_output=True,
         text=True,
         check=False,
     )
-    return (result.stdout or "") + (result.stderr or "")
+    return (result.stdout or "", result.stderr or "")
 
 
-def _scoped(logs, baseline):
-    """Return the portion of `logs` that appeared after `baseline`, or the
-    whole thing if `baseline` isn't a prefix (e.g. docker log rotation
-    dropped the earlier bytes, or the caller didn't pass a baseline).
-    Docker logs are append-only for a container's lifetime, so in practice
-    startswith() holds and this is just `logs[len(baseline):]`."""
-    if baseline and logs.startswith(baseline):
-        return logs[len(baseline):]
-    return logs
+def _scoped(logs, baseline=None):
+    """Return what each stream of `logs` gained since `baseline` (a get_container_logs()
+    snapshot), joined. Without a baseline, everything."""
+    baseline = baseline or ("", "")
+    return "".join(
+        now[len(before):] if now.startswith(before) else now
+        for now, before in zip(logs, baseline)
+    )
 
 
-def wait_for_trade_id(pattern, baseline="", timeout=30, interval=2):
+def wait_for_trade_id(pattern, baseline=None, timeout=30, interval=2):
     """Scan the (baseline-scoped) container logs for `pattern` — a compiled
     regex with exactly one capture group — and return the captured
     trade_id. Returns None on timeout. Used to discover the node-assigned
@@ -246,7 +248,7 @@ def wait_for_trade_id(pattern, baseline="", timeout=30, interval=2):
     return None
 
 
-def wait_for_logs(substrings, baseline="", timeout=30, interval=2):
+def wait_for_logs(substrings, baseline=None, timeout=30, interval=2):
     """Wait until every string in `substrings` shows up in the
     (baseline-scoped) container logs. Returns the scoped logs once found,
     or the last scoped logs seen if it times out (so callers can assert
