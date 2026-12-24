@@ -1691,3 +1691,22 @@ through controller.create_strategy(...) and removed when the trade ends
 (node.trader.remove_strategy). Nautilus doesn't care which class an instance 
 comes from, as long as it is a Strategy subclass with its own strategy_id. 
 Yours already use strategy_id = trade_id.
+
+
+//--------------------//
+//--------------------//
+//--------------------//
+
+https://qu6siy5a99.execute-api.ap-southeast-1.amazonaws.com/edge-node/month_stats?month=current&target=virtual
+
+https://qu6siy5a99.execute-api.ap-southeast-1.amazonaws.com/edge-node/month_stats?month=all&target=virtual
+https://qu6siy5a99.execute-api.ap-southeast-1.amazonaws.com/edge-node/month_stats?month=all&target=real
+
+
+//--------------------//
+//--------------------//
+//--------------------//
+
+smart → RangeClose
+
+smart2 → CandleSetup

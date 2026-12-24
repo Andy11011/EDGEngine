@@ -1,20 +1,18 @@
 """
 strategy_registry.py — picks the per-trade strategy class at runtime.
 
-Both trade_strategy_classic.py and trade_strategy_smart.py stay as they are (same
-TradeStrategy / TradeStrategyConfig names, same SM events, same request_cancel /
-lock-at-EP contract). They are imported under their own module names, so the
-old "copy one of them to trade_strategy.py at image build time" step is not needed.
+Strategies: "classic", "RangeClose" (formerly "smart"), "CandleSetup". Names are matched
+case-insensitively, and the old name "smart" still means RangeClose.
 
 Which strategy a trade gets (first match wins):
-  1. the "strategy" field of the open message ("smart" | "classic"), if present
+  1. the "strategy" field of the open message, if present
   2. trades_config.entry_strategy (set with PUT /strategy on edge-api)
   3. env DEFAULT_ENTRY_STRATEGY
-  4. "smart"
+  4. "RangeClose"
 
-Smart is long-only. For a SELL, EDGE_SMART_SHORTS decides:
+RangeClose and CandleSetup are long-only. For a SELL, EDGE_SMART_SHORTS decides:
   "classic" (default) -> the trade runs on the classic strategy instead
-  "cancel"            -> it stays smart, which cancels it (smart_long_only)
+  "cancel"            -> it keeps its strategy, which cancels it (long_only)
 
 Unknown values never crash the node: they are logged and the next level is used.
 """
@@ -25,15 +23,24 @@ import os
 import sys
 from typing import Any, Optional, Tuple, Type
 
+import trade_strategy_candlesetup as _candlesetup
 import trade_strategy_classic as _classic
-import trade_strategy_smart as _smart
+import trade_strategy_rangeclose as _rangeclose
 
 STRATEGIES = {
     "classic": (_classic.TradeStrategy, _classic.TradeStrategyConfig),
-    "smart": (_smart.TradeStrategy, _smart.TradeStrategyConfig),
+    "RangeClose": (_rangeclose.TradeStrategy, _rangeclose.TradeStrategyConfig),
+    "CandleSetup": (_candlesetup.TradeStrategy, _candlesetup.TradeStrategyConfig),
 }
 VALID = tuple(STRATEGIES)
-HARD_DEFAULT = "smart"
+HARD_DEFAULT = "RangeClose"
+LONG_ONLY = ("RangeClose", "CandleSetup")
+_ALIASES = {**{n.lower(): n for n in STRATEGIES}, "smart": "RangeClose"}
+
+
+def canonical_name(v: Any) -> Optional[str]:
+    """'smart' / 'rangeclose' -> 'RangeClose', etc. None if unknown or empty."""
+    return _ALIASES.get(str(v).strip().lower()) if v is not None else None
 
 
 def _clean(v: Any) -> Optional[str]:
@@ -47,10 +54,10 @@ def _valid(v: Any, where: str) -> Optional[str]:
     s = _clean(v)
     if s is None:
         return None
-    if s in STRATEGIES:
-        return s
-    print(f"⚠️ unknown strategy {s!r} from {where}; ignoring it", file=sys.stderr)
-    return None
+    name = canonical_name(s)
+    if name is None:
+        print(f"⚠️ unknown strategy {s!r} from {where}; ignoring it", file=sys.stderr)
+    return name
 
 
 def resolve_strategy(
@@ -65,9 +72,9 @@ def resolve_strategy(
         or _valid(os.getenv("DEFAULT_ENTRY_STRATEGY"), "DEFAULT_ENTRY_STRATEGY")
         or HARD_DEFAULT
     )
-    if name == "smart" and str(side).upper() == "SELL":
+    if name in LONG_ONLY and str(side).upper() == "SELL":
         if (_clean(os.getenv("EDGE_SMART_SHORTS")) or "classic") == "classic":
-            print("ℹ️ smart is long-only; this SELL runs on the classic strategy", file=sys.stderr)
+            print(f"ℹ️ {name} is long-only; this SELL runs on the classic strategy", file=sys.stderr)
             name = "classic"
     strategy_cls, config_cls = STRATEGIES[name]
     return name, strategy_cls, config_cls

@@ -94,7 +94,7 @@ class TradeStatus(BaseModel):
     tp_price: Optional[float] = Field(..., description="Take-profit price in USDT; null if the trade has none.")
     current_sl_price: Optional[float] = Field(None, description="Stop-loss resting now, in USDT: the last stop-loss moved by the lock at EP, "
                                                                 "or the initial one (sl_price) if it was never moved.")
-    strategy: Optional[str] = Field(None, description="Entry strategy that manages the trade: 'smart' or 'classic'. Null for trades opened before the strategy was recorded.")
+    strategy: Optional[str] = Field(None, description="Entry strategy that manages the trade: 'classic', 'RangeClose' or 'CandleSetup'. Null for trades opened before the strategy was recorded.")
 
 
 class TradeEventOut(BaseModel):
@@ -149,7 +149,7 @@ class TradeHistory(BaseModel):
     tp_price: Optional[float] = Field(..., description="Take-profit price, USDT.")
     current_sl_price: Optional[float] = Field(None, description="Stop-loss resting now (or at the end, for a finished trade), USDT: the last "
                                                                 "SLMoved value, else the initial sl_price.")
-    strategy: Optional[str] = Field(None, description="Entry strategy that managed the trade: 'smart' or 'classic'. Null for trades recorded before the strategy was stored.")
+    strategy: Optional[str] = Field(None, description="Entry strategy that managed the trade: 'classic', 'RangeClose' or 'CandleSetup'. Null for trades recorded before the strategy was stored.")
     status: Literal["Open", "Closed", "Cancelled"] = Field(..., description="Open = no terminal event yet; Closed = position exited; "
                                                                             "Cancelled = cancelled (check cancel_reason and entry_fill_price).")
     entry_fill_price: Optional[float] = Field(..., description="Price the entry filled at, USDT; null if the entry never filled.")
@@ -382,7 +382,7 @@ async def get_mainnet_usdt_balance():
 
 
 # ---------------------------------------------------------------------------
-# /strategy — which entry strategy NEW trades use ('smart' by default).
+# /strategy — which entry strategy NEW trades use ('RangeClose' by default).
 # Stored in trades_config.entry_strategy; the nodes read it when a trade opens,
 # so a change applies to the next trade without a restart. Trades already open
 # keep the strategy they started with. A message that carries its own "strategy"
@@ -391,14 +391,30 @@ async def get_mainnet_usdt_balance():
 STRATEGY_WRITE_KEY = os.getenv("STRATEGY_WRITE_KEY") or None
 
 
+StrategyName = Literal["classic", "RangeClose", "CandleSetup"]
+_STRATEGY_NAMES = {"classic": "classic", "rangeclose": "RangeClose", "candlesetup": "CandleSetup", "smart": "RangeClose"}
+
+
+def _strategy_name(value: Any) -> Any:
+    """Canonical spelling ('smart' is the old name of RangeClose); unknown values pass through."""
+    return _STRATEGY_NAMES.get(str(value).strip().lower(), value)
+
+
 class StrategyResponse(BaseModel):
-    strategy: Literal["smart", "classic"] = Field(..., description="Entry strategy used for new trades.")
-    available: List[str] = Field(default_factory=lambda: ["smart", "classic"], description="Accepted values.")
+    strategy: StrategyName = Field(..., description="Entry strategy used for new trades.")
+    available: List[str] = Field(default_factory=lambda: ["classic", "RangeClose", "CandleSetup"], description="Accepted values.")
 
 
 class SetStrategyRequest(BaseModel):
-    strategy: Literal["smart", "classic"] = Field("smart", description="'smart' (default): waits for a qualifying candle close, long only (shorts fall back to classic). "
-                                                                       "'classic': limit entry at EP.")
+    strategy: StrategyName = Field("RangeClose", description="'RangeClose' (default): waits for a candle closing in the zone. "
+                                                             "'CandleSetup': waits for a candle pattern closing in the zone. "
+                                                             "Both are long only (shorts fall back to classic). "
+                                                             "'classic': limit entry at EP.")
+
+    @field_validator("strategy", mode="before")
+    @classmethod
+    def _normalise(cls, v: Any) -> Any:
+        return _strategy_name(v)
 
 
 def _meta_dict(raw: Any) -> Dict[str, Any]:
@@ -415,7 +431,7 @@ def _strategy_from_events(events: Optional[List[Dict[str, Any]]]) -> Optional[st
     for e in events or []:
         name = _meta_dict(e.get("metadata")).get("strategy")
         if name:
-            return str(name)
+            return str(_strategy_name(name))
     return None
 
 
@@ -426,10 +442,10 @@ async def get_strategy():
         cfg = await db.get_trades_config()
     except Exception as e:
         raise HTTPException(status_code=503, detail=f"Could not read strategy: {e}")
-    return StrategyResponse(strategy=cfg.get("entry_strategy") or "smart")
+    return StrategyResponse(strategy=_strategy_name(cfg.get("entry_strategy") or "RangeClose"))
 
 
-@app.put("/strategy", response_model=StrategyResponse, summary="Set the entry strategy for new trades (smart | classic)")
+@app.put("/strategy", response_model=StrategyResponse, summary="Set the entry strategy for new trades (classic | RangeClose | CandleSetup)")
 async def set_strategy(
     body: SetStrategyRequest,
     x_api_key: Optional[str] = Header(None, description="Shared secret; required only when STRATEGY_WRITE_KEY is set on the server."),

@@ -2,9 +2,7 @@
 
 ## Top Priority
 
-
-- [ ] Monthly Performance API
-- [ ] Maybe new Stratagy Smart2 with special candle setup?
+- [ ] Maybe new Stratagy Smart2 with special candle setup
     - [ ] Hammer
     - [ ] Bullish Engulfing
     - [ ] Morning Star
@@ -12,6 +10,7 @@
     - [ ] Doji
     - [ ] Inverted Hummer
 - [ ] Node can reboot ocasionally - restore after reboot
+- [X] ~~*Monthly Performance API*~~ [2026-12-23]
 - [X] ~~*Remove Update SL API*~~ [2026-12-22]
 - [X] ~~*Return back locking at 6 candles*~~ [2026-12-22]
 - [X] ~~*Ability to choose stratagy - smart or classic*~~ [2026-12-16]

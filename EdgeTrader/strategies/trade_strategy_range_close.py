@@ -1,4 +1,6 @@
-"""SMART per‑trade strategy and state machine (LONG only).
+"""RangeClose per‑trade strategy and state machine (LONG only). Formerly "smart".
+
+Also the base class of CandleSetup (trade_strategy_candlesetup.py), which only changes the entry decision.
 
 Same lifecycle as trade_strategy_classic.py (SL/TP protection, lock-at-EP stop moves, cancel/exit
 requests, event sourcing), but the ENTRY is different:
@@ -15,8 +17,7 @@ requests, event sourcing), but the ENTRY is different:
 
 The size is calculated by the node from EP and SL, exactly as before.
 
-This file is copied to `trade_strategy.py` at image build time (see the Dockerfiles), so the
-nodes keep doing `from trade_strategy import TradeStrategy, TradeStrategyConfig`.
+strategy_registry.py imports this module under its own name.
 """
 
 from __future__ import annotations
@@ -59,9 +60,9 @@ PROTECTION_CANCEL_TIMEOUT_S = 15.0
 REASON_TARGET_BEFORE_FILL = "target_before_fill"   # target reached while the entry was still pending
 REASON_LOCK_EXIT = "lock_not_in_profit_exit"    # N candles after the fill and not beyond EP
 REASON_LOCK_FAILED = "lock_sl_failed_exit"       # the SL at EP was refused (or the old one vanished late)
-REASON_CANDLE_BELOW_SL = "candle_closed_below_sl"  # smart: a candle closed below the stop-loss while waiting
-REASON_SMART_LONG_ONLY = "smart_long_only"         # smart: the strategy does not trade shorts (yet)
-REASON_SMART_BAD_LEVELS = "smart_invalid_levels"   # smart: needs ep and sl with sl < ep
+REASON_CANDLE_BELOW_SL = "candle_closed_below_sl"  # setup wait: a candle closed below the stop-loss while waiting
+REASON_LONG_ONLY = "long_only"                     # the strategy does not trade shorts (yet)
+REASON_BAD_LEVELS = "invalid_zone_levels"          # needs ep and sl with sl < ep
 REASON_PROTECTION_FAILED = "protection_failed_exit"  # SL/TP rejected after the entry filled -> exit at market
 
 
@@ -76,9 +77,9 @@ DEFAULT_CANCEL_ON_TARGET = _env_bool("EDGE_CANCEL_ON_TARGET", True)
 R_ALERTS = _env_bool("EDGE_R_ALERTS", True)                                              # master switch
 R_ALERT_FIRST_LEVEL = int(os.getenv("EDGE_R_ALERT_FIRST", "2"))                          # first R level that alerts
 
-STRATEGY_NAME = "smart"
+STRATEGY_NAME = "RangeClose"
 
-# Smart entry (see "Smart entry" below).
+# Setup entry (see "Setup entry" below).
 SMART_WICK_RATIO = float(os.getenv("EDGE_SMART_WICK_RATIO", "0.30"))        # Case B: min lower wick / (high-low)
 SMART_BAR_LAG_S = float(os.getenv("EDGE_SMART_BAR_LAG_SECONDS", "60"))      # a candle may have opened up to this long before the
                                                                             # trade started (SQS/start-up delay) and still be judged
@@ -97,7 +98,7 @@ class TradeState(Enum):
     does not transition further.
     """
     VALIDATING = auto()
-    AWAITING_SETUP = auto()     # smart only: no order yet, waiting for a qualifying candle close
+    AWAITING_SETUP = auto()     # setup strategies only: no order yet, waiting for a qualifying candle close
     PLACING_ENTRY = auto()
     AWAITING_FILL = auto()
     PROTECTING = auto()
@@ -140,19 +141,19 @@ class OrderManagementSM:
         self.extra_data["cancel_reason"] = reason or "validation_failed"
 
     def await_setup(self) -> None:
-        """Smart: validation passed, no order is sent yet; wait for a qualifying candle."""
+        """Setup wait: validation passed, no order is sent yet; wait for a qualifying candle."""
         if self.state != TradeState.PLACING_ENTRY:
             raise ValueError(f"await_setup only from PLACING_ENTRY, not {self.state}")
         self.state = TradeState.AWAITING_SETUP
 
     def setup_confirmed(self) -> None:
-        """Smart: a candle qualified → the market entry is about to be sent."""
+        """Setup wait: a candle qualified → the market entry is about to be sent."""
         if self.state != TradeState.AWAITING_SETUP:
             raise ValueError(f"setup_confirmed only from AWAITING_SETUP, not {self.state}")
         self.state = TradeState.PLACING_ENTRY
 
     def setup_cancelled(self, reason: str = "") -> None:
-        """Smart: cancelled while waiting (candle closed below SL, user/scanner cancel, ...).
+        """Setup wait: cancelled while waiting (candle closed below SL, user/scanner cancel, ...).
         Nothing was sent to the venue."""
         if self.state != TradeState.AWAITING_SETUP:
             raise ValueError(f"setup_cancelled only from AWAITING_SETUP, not {self.state}")
@@ -296,6 +297,9 @@ class TradeStrategy(Strategy):
     Owns an OrderManagementSM and reacts to order events.
     """
 
+    #: Recorded in event metadata and logs. Subclasses override it.
+    strategy_name = STRATEGY_NAME
+
     def __init__(
         self,
         config: TradeStrategyConfig,
@@ -348,7 +352,7 @@ class TradeStrategy(Strategy):
         self._started_ns: int = 0
         self._target_cancel_fired = False
 
-        # Smart entry state
+        # Setup entry state
         self._entry_submitted = False
         self._entry_check_meta: Dict[str, Any] = {}   # the qualifying candle, attached to EntrySubmitted
         self._opened_emitted = False                  # 'Opened' is written once (when the wait starts)
@@ -398,7 +402,7 @@ class TradeStrategy(Strategy):
     #   ProtectionCancelSent  cancel sent for a resting SL/TP before a market exit
     #   OrderRejected     venue rejected an order (any role)
     #   OrderDenied       Nautilus risk engine denied an order (any role)
-    #   CandleChecked     smart: one closed candle judged while waiting (OHLC, wick %, case, decision)
+    #   CandleChecked     setup wait: one closed candle judged while waiting (OHLC, wick %, case, decision)
     #   Closed/Cancelled  terminal event, carries close_reason / cancel_reason
     #
     # Per-event details (order role, client/venue order ids, qty, commission,
@@ -483,7 +487,7 @@ class TradeStrategy(Strategy):
                     fill_price=fill_price,
                     close_reason=close_reason,
                     cancel_reason=cancel_reason,
-                    metadata={"strategy": STRATEGY_NAME, **metadata},
+                    metadata={"strategy": self.strategy_name, **metadata},
                     target=self.config.target,
                 )
                 self.log.info(
@@ -563,7 +567,7 @@ class TradeStrategy(Strategy):
     def on_start(self) -> None:
         """Start the strategy: open the trade and submit the entry order."""
         self.log.info(
-            f"🚀 TradeStrategy[{STRATEGY_NAME}] started for {self.config.trade_id} "
+            f"🚀 TradeStrategy[{self.strategy_name}] started for {self.config.trade_id} "
             f"(instrument={self.config.instrument_id})"
         )
 
@@ -575,18 +579,18 @@ class TradeStrategy(Strategy):
         #     self.stop()
         #     return
 
-        # Smart strategy: long only, and it needs a zone [SL, EP].
+        # Long only, and it needs a zone [SL, EP].
         if not self._is_long():
-            self.log.warning(f"{self.config.trade_id}: smart strategy trades longs only; cancelling")
-            self.sm.force_cancel(reason=REASON_SMART_LONG_ONLY)
+            self.log.warning(f"{self.config.trade_id}: {self.strategy_name} trades longs only; cancelling")
+            self.sm.force_cancel(reason=REASON_LONG_ONLY)
             self._finalize_and_stop()
             return
         if self.config.entry_price is None or self.config.sl_price is None or not self.config.sl_price < self.config.entry_price:
             self.log.warning(
-                f"{self.config.trade_id}: smart strategy needs ep and sl with sl < ep "
+                f"{self.config.trade_id}: {self.strategy_name} needs ep and sl with sl < ep "
                 f"(ep={self.config.entry_price}, sl={self.config.sl_price}); cancelling"
             )
-            self.sm.force_cancel(reason=REASON_SMART_BAD_LEVELS)
+            self.sm.force_cancel(reason=REASON_BAD_LEVELS)
             self._finalize_and_stop()
             return
 
@@ -624,10 +628,10 @@ class TradeStrategy(Strategy):
             self._finalize_and_stop()
             return
 
-        # No order yet: wait for a candle that qualifies (see "Smart entry").
+        # No order yet: wait for a candle that qualifies (see "Setup entry").
         self._start_setup_wait()
 
-    # ---------- Smart entry: wait for a qualifying candle ----------
+    # ---------- Setup entry: wait for a qualifying candle ----------
     #
     # Nothing is sent when the trade starts. The trade sits in AWAITING_SETUP and judges every
     # candle that closes (long only, zone = [SL, EP]; see candle_utils.evaluate_long_zone_candle):
@@ -651,11 +655,11 @@ class TradeStrategy(Strategy):
         self._emit(
             "Opened",
             metadata={
-                "strategy": STRATEGY_NAME,
+                "strategy": self.strategy_name,
                 "phase": "awaiting_setup",
                 "zone_low": self.config.sl_price,
                 "zone_high": self.config.entry_price,
-                "min_wick_ratio": SMART_WICK_RATIO,
+                **self._setup_metadata(),
                 "bar_type": str(self.config.bar_type),
             },
         )
@@ -663,6 +667,10 @@ class TradeStrategy(Strategy):
             f"⏳ {self.config.trade_id}: waiting for a candle closing in "
             f"[{self.config.sl_price}, {self.config.entry_price}] (bar={self.config.bar_type})"
         )
+
+    def _setup_metadata(self) -> Dict[str, Any]:
+        """Entry-rule settings stored with the 'Opened' event."""
+        return {"min_wick_ratio": SMART_WICK_RATIO}
 
     def _evaluate_setup_bar(self, bar: Bar, bar_open_ns: int) -> None:
         """A candle closed while waiting: log it and enter / cancel / keep waiting."""
@@ -743,7 +751,7 @@ class TradeStrategy(Strategy):
         if self._is_entry_order(event) and self.sm.state == TradeState.PLACING_ENTRY:
             self.sm.entry_accepted()
             self.log.info(f"✅ Entry order accepted, awaiting fill (trade={self.config.trade_id})")
-            # Smart: 'Opened' was already written when the wait started; a second one would
+            # Setup wait: 'Opened' was already written when the wait started; a second one would
             # list the trade twice in /active_trades.
             if not self._opened_emitted:
                 self._opened_emitted = True
@@ -1193,7 +1201,7 @@ class TradeStrategy(Strategy):
         reason, _details = self._exit_request
 
         if self.sm.state == TradeState.AWAITING_SETUP:
-            # Smart: no order exists yet, so there is nothing to cancel at the venue.
+            # Setup wait: no order exists yet, so there is nothing to cancel at the venue.
             self.log.info(f"Cancelling {self.config.trade_id} before entry" + (f" ({reason})" if reason else ""))
             self.sm.setup_cancelled(reason=reason or "entry_cancelled")
             self._finalize_and_stop()

@@ -163,11 +163,18 @@ class TradeEventsDB:
             """)
             # Seed the single config row on first run only — never overwrite
             # an existing row (that's what update_trades_config is for).
-            # Which entry strategy new trades use ('smart' | 'classic'); see strategy_registry.py.
+            # Which entry strategy new trades use ('classic' | 'RangeClose' | 'CandleSetup'); see strategy_registry.py.
             await conn.execute("""
                 ALTER TABLE trades_config
-                ADD COLUMN IF NOT EXISTS entry_strategy VARCHAR(10) NOT NULL DEFAULT 'smart'
+                ADD COLUMN IF NOT EXISTS entry_strategy VARCHAR(20) NOT NULL DEFAULT 'RangeClose'
             """)
+            # Older installs: VARCHAR(10) is too short for 'CandleSetup', and 'smart' was renamed.
+            await conn.execute("""
+                ALTER TABLE trades_config
+                ALTER COLUMN entry_strategy TYPE VARCHAR(20),
+                ALTER COLUMN entry_strategy SET DEFAULT 'RangeClose'
+            """)
+            await conn.execute("UPDATE trades_config SET entry_strategy = 'RangeClose' WHERE entry_strategy = 'smart'")
             await conn.execute("""
                 INSERT INTO trades_config (id, risk_ratio, virtual_balance_usdt)
                 VALUES (1, 0.001, 500)
@@ -442,7 +449,7 @@ class TradeEventsDB:
                 "SELECT risk_ratio, virtual_balance_usdt, entry_strategy, updated_at FROM trades_config WHERE id = 1"
             )
             if row is None:
-                return {"risk_ratio": 0.001, "virtual_balance_usdt": 500.0, "entry_strategy": "smart", "updated_at": None}
+                return {"risk_ratio": 0.001, "virtual_balance_usdt": 500.0, "entry_strategy": "RangeClose", "updated_at": None}
             return {
                 "risk_ratio": float(row["risk_ratio"]),
                 "virtual_balance_usdt": float(row["virtual_balance_usdt"]),
