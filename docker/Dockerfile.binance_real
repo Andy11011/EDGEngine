@@ -19,6 +19,7 @@ RUN pip install --no-cache-dir -r requirements-nodes.txt
 COPY EdgeTrader/*.py ./
 COPY EdgeTrader/strategies/*.py ./
 COPY EdgeTrader/math/*.py ./
+COPY EdgeTrader/indicators/*.py ./
 COPY EdgeTrader/nodes/binance_real_node.py ./
 COPY EdgeTrader/sinks/*.py ./
 
